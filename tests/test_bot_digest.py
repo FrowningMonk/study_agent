@@ -532,6 +532,28 @@ def test_digest_list_buttons_summary_and_more(tg, tmp_db, habr, llm, sync_spawn,
     assert len(_callbacks(markup)) == 2
 
 
+def test_rich_digest_uses_the_same_ranked_lists_and_clicks(rich_tg, tmp_db, habr, llm, sync_spawn, now):
+    habr_store.add_subscription(OWNER, 'python')
+    habr.fill(digest.digest_day(now), site=8, hubs=7)
+    _send(OWNER, '/digest_now')
+    site, hubs = [a[1].to_dict() for name, a, _ in rich_tg if name == 'send_rich_message']
+    assert site['blocks'][0]['text'] == 'Лучшее на Хабре'
+    assert hubs['blocks'][0]['text'] == 'Твои хабы'
+    assert hubs['blocks'][-1]['text'] == digest.TEXT_FOOTER
+    assert site['blocks'][2]['text'] == 'О чём: Статья 100'
+    assert llm.calls == []
+    assert habr_store.get_viewed_ids(OWNER) == set()
+    buttons = [b['text'][1]['button'] for b in site['blocks'] if isinstance(b.get('text'), list)]
+    assert len(buttons) == 5
+    _press(OWNER, buttons[1]['callback_data'])
+    assert llm.calls == [habr_api.canonical_url(101)]
+    assert habr_store.get_viewed_ids(OWNER) == {101}
+    _press(OWNER, hubs['blocks'][-2]['buttons'][0]['callback_data'])
+    page = [a[1].to_dict() for name, a, _ in rich_tg if name == 'send_rich_message'][-1]
+    assert page['blocks'][1]['text']['text'] == 'Статья 205'
+    assert len(llm.calls) == 1
+
+
 def test_digest_settings_error_reported(tg, tmp_db, monkeypatch):
     def broken(*a, **kw):
         raise RuntimeError('db is locked')

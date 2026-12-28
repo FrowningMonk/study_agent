@@ -79,6 +79,10 @@ __all__ = [
     'get_articles_by_idea',
     'get_ideas_by_article',
     'get_user_articles',
+    'get_readable_article',
+    'catalog_page',
+    'delete_unlinked_article',
+    'move_article',
     'update_idea_md',
     'get_idea_md',
     # Таблица users
@@ -515,6 +519,20 @@ def is_article_linked_to_other_users_idea(article_id: int, user_id: int) -> bool
         conn.close()
 
 
+def delete_unlinked_article(article_id: int, user_id: int) -> bool:
+    """A fresh summary may have been saved via a second message since the offer."""
+    conn = _get_connection()
+    try:
+        with conn:
+            return conn.execute(
+                """DELETE FROM articles WHERE id = ? AND user_id = ?
+                   AND NOT EXISTS (SELECT 1 FROM idea_articles WHERE article_id = articles.id)""",
+                (article_id, user_id),
+            ).rowcount > 0
+    finally:
+        conn.close()
+
+
 def delete_article(article_id: int) -> bool:
     """
     Удаляет статью из базы данных по её ID.
@@ -628,7 +646,7 @@ def get_user_ideas(user_id: int) -> list[dict]:
             SELECT id, name, description, user_id, created_at, updated_at
             FROM ideas
             WHERE user_id = ?
-            ORDER BY created_at DESC
+            ORDER BY created_at DESC, id DESC
             """,
             (user_id,),
         )
@@ -918,6 +936,95 @@ def get_ideas_by_article(article_id: int, user_id: int) -> list[dict]:
         )
         rows = cursor.fetchall()
         return [dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
+def get_readable_article(article_id: int, user_id: int) -> dict | None:
+    """Check access again on every button, including shared Habr cache hits."""
+    conn = _get_connection()
+    try:
+        row = conn.execute(
+            """SELECT a.id, a.url, a.title, a.summary, a.model_used, a.source FROM articles a
+               WHERE a.id = :article AND (
+                 a.user_id = :user OR EXISTS (
+                    SELECT 1 FROM idea_articles ia JOIN ideas i ON i.id = ia.idea_id
+                    WHERE ia.article_id = a.id AND i.user_id = :user
+                 ) OR EXISTS (
+                    SELECT 1 FROM article_views v WHERE v.habr_id = a.habr_id AND v.user_id = :user
+                 )
+               )""", {'article': article_id, 'user': user_id},
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def move_article(article_id: int, user_id: int, source: int, targets: set[int]) -> bool:
+    """Move only between this user's ideas. A stale target must never lose the source."""
+    if not targets or source in targets:
+        return False
+    conn = _get_connection()
+    try:
+        with conn:
+            conn.execute('BEGIN IMMEDIATE')
+            linked = conn.execute(
+                """SELECT 1 FROM idea_articles ia JOIN ideas i ON ia.idea_id = i.id
+                   WHERE ia.article_id = ? AND i.id = ? AND i.user_id = ?""",
+                (article_id, source, user_id),
+            ).fetchone()
+            if not linked or not targets.issubset(
+                row[0] for row in conn.execute('SELECT id FROM ideas WHERE user_id = ?', (user_id,))
+            ):
+                return False
+            now = datetime.now().isoformat()
+            conn.executemany(
+                """INSERT INTO idea_articles (idea_id, article_id, user_confirmed, added_at)
+                   VALUES (?, ?, 1, ?) ON CONFLICT(idea_id, article_id) DO NOTHING""",
+                [(target, article_id, now) for target in targets],
+            )
+            conn.execute('DELETE FROM idea_articles WHERE article_id = ? AND idea_id = ?', (article_id, source))
+            return True
+    finally:
+        conn.close()
+
+
+def catalog_page(user_id: int, kind: str, page: int, size: int, idea_id: int = 0) -> tuple[list[dict], int, int]:
+    """Return a bounded page, total count and effective index after possible deletions.
+
+    All SQL fragments are constants. No article bodies or summaries are loaded.
+    """
+    if kind == 'ideas':
+        fields = """i.id, i.name, i.description,
+                    (SELECT count(*) FROM idea_articles WHERE idea_id = i.id) AS article_count"""
+        source = 'ideas i WHERE i.user_id = :user'
+        order = 'i.created_at DESC, i.id DESC'
+    elif kind == 'articles':
+        fields = """a.id, a.source, a.title,
+                    (SELECT group_concat(i.name, ', ') FROM idea_articles ia JOIN ideas i ON i.id = ia.idea_id
+                     WHERE ia.article_id = a.id AND i.user_id = :user) AS idea_names"""
+        source = """articles a WHERE a.user_id = :user OR a.id IN (
+                      SELECT ia.article_id FROM idea_articles ia JOIN ideas i ON i.id = ia.idea_id
+                      WHERE i.user_id = :user)"""
+        order = 'a.processed_at DESC, a.id DESC'
+    elif kind == 'folder':
+        fields = 'a.id, a.source, a.title'
+        source = """idea_articles ia JOIN articles a ON a.id = ia.article_id
+                    JOIN ideas i ON i.id = ia.idea_id WHERE i.id = :idea AND i.user_id = :user"""
+        order = 'ia.added_at DESC, ia.id DESC'
+    else:
+        raise ValueError('Unknown catalog')
+    params = {'user': user_id, 'idea': idea_id, 'size': size}
+    conn = _get_connection()
+    try:
+        conn.execute('BEGIN')
+        total = conn.execute(f'SELECT count(*) FROM {source}', params).fetchone()[0]
+        page = max(0, min(page, (total - 1) // size))
+        params['offset'] = page * size
+        rows = conn.execute(
+            f'SELECT {fields} FROM {source} ORDER BY {order} LIMIT :size OFFSET :offset', params
+        )
+        return [dict(row) for row in rows], total, page
     finally:
         conn.close()
 

@@ -414,14 +414,14 @@ def test_wipe_confirm_deletes_articles_keeps_ideas(tg, tmp_db):
     _seed_articles(tmp_db, 2)
     owner = bot_module.OWNER_ID
     idea_id = tmp_db.create_idea('I', None, owner)
-    bot_module.pending_article_links[owner] = {'article_id': 1}
-    bot_module.pending_assign_list[FRIEND] = {'article_id': 2}
+    bot_module._remember_picker(owner, 11, bot_module.IdeaSelection(1))
+    bot_module._remember_picker(FRIEND, 12, bot_module.IdeaSelection(2))
 
     bot_module.bot.process_new_updates([_callback_update(owner, bot_module.WIPE_CONFIRM_CALLBACK)])
 
     assert tmp_db.count_articles() == 0
     assert tmp_db.get_idea_by_id(idea_id, owner) is not None
-    assert bot_module.pending_article_links == {} and bot_module.pending_assign_list == {}
+    assert bot_module.pending_article_links == {}
     assert ('edit_message_text', (bot_module.MSG_WIPE_DONE.format(count=2), owner, 11), {}) in tg
 
 

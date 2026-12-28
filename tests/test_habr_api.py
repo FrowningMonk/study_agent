@@ -10,6 +10,7 @@ import logging
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from unittest.mock import Mock
 
 import pytest
 import requests
@@ -992,17 +993,23 @@ def test_wait_timeout_raises_habr_busy(fake_habr, monkeypatch, article_fixture):
     fake = fake_habr(_ok_article(article_fixture))
     assert not issubclass(habr_api.HabrBusy, habr_api.HabrUnavailable)
 
+    # Check the exact requested timeout on a real lock. Windows can round
+    # the observed wait by a timer tick.
+    lock = Mock(wraps=habr_api._lock)
+    monkeypatch.setattr(habr_api, '_lock', lock)
     habr_api._lock.acquire()
     try:
-        started = time.monotonic()
+        started = time.perf_counter()
         with pytest.raises(habr_api.HabrBusy) as excinfo:
             habr_api.fetch_article(1102920, wait_timeout=0.1)
         assert not isinstance(excinfo.value, habr_api.HabrUnavailable)
-        assert 0.1 <= time.monotonic() - started < 2
+        lock.acquire.assert_called_with(timeout=0.1)
+        assert time.perf_counter() - started < 2
         for call in (lambda: habr_api.fetch_rss_since(SINCE, hubs=['python'], wait_timeout=0.05),
                      lambda: habr_api.fetch_hub_catalog(wait_timeout=0.05)):
             with pytest.raises(habr_api.HabrBusy):
                 call()
+            lock.acquire.assert_called_with(timeout=0.05)
         assert fake.log == []
 
         # Background mode: waits as long as needed, succeeds after release

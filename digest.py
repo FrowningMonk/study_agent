@@ -193,14 +193,12 @@ def _summary_rows(list_id: int, count: int) -> feed.Rows:
 def _render_part(header: str, list_id: int, items: list[dict], descriptions: dict[int, str]) -> tuple[str, feed.Rows]:
     top = items[:feed.DIGEST_TOP]
     blocks = [header]
-    for pos, item in enumerate(top, start=1):
-        line = feed.render_line(pos, {'title': item.get('title'), 'score': item.get('score'),
-                                      'comments': item.get('comments')})
-        description = descriptions.get(item['habr_id'])
-        blocks.append(f'{line}\n{description}' if description else line)
-    rows = _summary_rows(list_id, len(top))
-    if len(items) > feed.DIGEST_TOP:
-        rows.append(feed.more_row(list_id, 0))
+    cards = [feed.ArticlePreview.from_meta(pos, item, descriptions.get(item['habr_id']) or '')
+             for pos, item in enumerate(top, start=1)]
+    for card in cards:
+        blocks.append(f'{card.line()}\n{card.description}' if card.description else card.line())
+    more = 0 if len(items) > feed.DIGEST_TOP else None
+    rows = feed.ArticleRows(_summary_rows(list_id, len(top)), list_id, header, cards, more)
     return '\n\n'.join(blocks), rows
 
 
@@ -248,6 +246,7 @@ def build_user_digest(user_id: int, day_articles: list[dict], digest_date: date,
         list_ids.append(list_id)
         parts.append(_render_part(header, list_id, items, descriptions))
     text, rows = parts[-1]
+    rows.footer = TEXT_FOOTER
     parts[-1] = (_with_footer(text), rows)
     return {'parts': parts, 'list_ids': list_ids}
 

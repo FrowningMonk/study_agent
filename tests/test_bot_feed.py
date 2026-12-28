@@ -150,8 +150,8 @@ def _send(user_id, text, update_id=1):
     bot_module.bot.process_new_updates([_message_update(user_id, text, update_id=update_id)])
 
 
-def _press(user_id, data, update_id=2):
-    bot_module.bot.process_new_updates([_callback_update(user_id, data, update_id=update_id)])
+def _press(user_id, data, update_id=2, message_id=11):
+    bot_module.bot.process_new_updates([_callback_update(user_id, data, update_id, message_id)])
 
 
 def _press_with_markup(user_id, data, keyboard, update_id=3):
@@ -323,7 +323,9 @@ def test_subscribe_unexpected_catalog_error_friendly(tg, habr, monkeypatch):
 
 def test_subscribe_stale_catalog_used_when_habr_busy(tg, habr, monkeypatch):
     _with_catalog()
-    monkeypatch.setattr(hubs, 'CATALOG_MAX_AGE', timedelta(0))
+    # Windows can return the same timestamp for the write and the following read.
+    stale_at = datetime.fromisoformat(habr_store.catalog_fetched_at()) + timedelta(days=8)
+    monkeypatch.setattr(hubs, '_now', lambda: stale_at)
     habr.catalog_error = habr_api.HabrBusy('busy')
 
     _send(FRIEND, '/subscribe rust')
@@ -344,13 +346,15 @@ def test_subscribe_catalog_unavailable_message(tg, habr):
 
 def test_subscribe_stale_catalog_used_silently(tg, habr, tmp_db, monkeypatch):
     _with_catalog()
-    monkeypatch.setattr(hubs, 'CATALOG_MAX_AGE', timedelta(0))
+    stale_at = datetime.fromisoformat(habr_store.catalog_fetched_at()) + timedelta(days=8)
+    monkeypatch.setattr(hubs, '_now', lambda: stale_at)
     habr.catalog_error = habr_api.HabrUnavailable('http', 503)
 
     _send(FRIEND, '/subscribe rust')
 
     assert hubs.list_subscriptions(FRIEND) == ['rust']
     assert bot_module.MSG_CATALOG_UNAVAILABLE not in _texts(tg, FRIEND)
+    assert habr.count('catalog') == 1
 
 
 def test_subscribe_throttle_timeout_message(tg, habr):
@@ -735,11 +739,12 @@ def test_summary_on_other_users_cached_article_then_link_to_own_idea(tg, habr, l
 
     _press(FRIEND, f'hl:s:{list_id}:1')
     assert bot_module.MSG_LINK_SELECT_IDEAS in _texts(tg, FRIEND)
-    assert bot_module.pending_article_links[FRIEND]['article_id'] == article_id
-    assert bot_module.pending_article_links[FRIEND]['created_now'] is False
+    message_id, = bot_module.pending_article_links[FRIEND]
+    state = bot_module.pending_article_links[FRIEND][message_id]
+    assert state.article_id == article_id and not state.created_now
 
-    _press(FRIEND, f'toggle_link:{idea}', update_id=3)
-    _press(FRIEND, 'link_done', update_id=4)
+    _press(FRIEND, f'toggle_link:{idea}', update_id=3, message_id=message_id)
+    _press(FRIEND, 'link_done', update_id=4, message_id=message_id)
 
     assert _idea_links(tmp_db) == [(article_id, idea)]
     assert _edits(tg, FRIEND) == [bot_module.MSG_LINK_DONE.format(ideas='Идея')]
@@ -752,9 +757,7 @@ def test_link_done_without_view_row_creates_no_link(tg, habr, llm, tmp_db):
     """Same session for FRIEND, but no «Саммари» click: no article_views row, no link."""
     article_id = _save_cached(tmp_db)
     idea = tmp_db.create_idea('Идея', None, FRIEND)
-    bot_module.pending_article_links[FRIEND] = {
-        'article_id': article_id, 'selected_ideas': set(), 'created_now': False,
-    }
+    bot_module._remember_picker(FRIEND, 11, bot_module.IdeaSelection(article_id))
 
     _press(FRIEND, f'toggle_link:{idea}', update_id=3)
     _press(FRIEND, 'link_done', update_id=4)
@@ -849,6 +852,30 @@ def test_view_source_mapping_all_list_kinds(tg, habr, llm, tmp_db, sync_spawn, m
 
     assert _views(tmp_db, FRIEND) == [(HABR_ID, source)]
     assert kinds and set(kinds) == {kind}
+
+
+def test_rich_feed_and_waiters(rich_tg, habr, llm, tmp_db, captured_spawn):
+    habr.items = [_item(HABR_ID, hours_ago=1), _item(345, hours_ago=3)]
+    expected_next = []
+    for msg_id, uid in enumerate((OWNER, FRIEND), 60):
+        habr_store.add_subscription(uid, 'python')
+        _send(uid, '/feed')
+        page = rich_tg[-1][1][1].to_dict()
+        assert page['blocks'][1]['text']['text'] == 'Article 123'
+        expected_next.append(page['blocks'][5]['text'][1]['button']['callback_data'])
+        _press(uid, page['blocks'][2]['text'][1]['button']['callback_data'], message_id=msg_id)
+    assert len(captured_spawn) == 1 and not llm.calls
+    rich_tg.clear()
+    captured_spawn[0]()
+    sent = [(a[0], a[1].to_dict(), _buttons(kw['reply_markup']))
+            for name, a, kw in rich_tg if name == 'send_rich_message']
+    assert [s[0] for s in sent] == [OWNER, FRIEND]
+    assert sent[0][1]['blocks'][:-1] == sent[1][1]['blocks'][:-1] and len(llm.calls) == 1
+    assert expected_next[0] != expected_next[1]
+    assert [s[1]['blocks'][-1]['buttons'][0]['callback_data'] for s in sent] == expected_next
+    assert [kw['reply_parameters'].message_id for name, _, kw in rich_tg if name == 'send_rich_message'] == [60, 61]
+    assert sent[0][2][1].startswith('link_skip:')
+    assert sent[1][2] == sent[0][2][:1]
 
 
 def test_summary_button_same_user_twice_says_already_preparing(tg, habr, llm, tmp_db, sync_spawn):
