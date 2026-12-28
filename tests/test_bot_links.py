@@ -121,8 +121,13 @@ def _send(user_id, text, update_id=1):
     bot_module.bot.process_new_updates([_message_update(user_id, text, update_id=update_id)])
 
 
-def _press(user_id, data, update_id=2):
-    bot_module.bot.process_new_updates([_callback_update(user_id, data, update_id=update_id)])
+def _press(user_id, data, update_id=2, message_id=11):
+    bot_module.bot.process_new_updates([_callback_update(user_id, data, update_id, message_id)])
+
+
+def _picker_id():
+    message_id, = bot_module.pending_article_links[FRIEND]
+    return message_id
 
 
 def _texts(sent, chat_id):
@@ -235,7 +240,7 @@ def test_new_habr_article_fetched_via_canonical_url(tg, tmp_db, fake):
     assert texts[1].endswith('NEW SUMMARY')
     assert texts[2] == bot_module.MSG_LINK_SELECT_IDEAS
     assert f'link_skip:{row["id"]}' in _buttons(_markups(tg, FRIEND)[2])
-    assert bot_module.pending_article_links[FRIEND]['created_now'] is True
+    assert bot_module.pending_article_links[FRIEND][_picker_id()].created_now is True
     # Status message is removed, not left behind
     assert [s[0] for s in tg].count('delete_message') == 1
 
@@ -323,11 +328,11 @@ def test_link_skip_keeps_row_created_by_other_user(tg, tmp_db, fake, kek, monkey
 
     _press(FRIEND, f'hl:s:{list_id}:1')
 
-    session = bot_module.pending_article_links[FRIEND]
-    assert session['article_id'] == article_id and session['created_now'] is False
+    session = bot_module.pending_article_links[FRIEND][_picker_id()]
+    assert session.article_id == article_id and session.created_now is False
     assert fake.calls == []                                # cached: no new generation
 
-    _press(FRIEND, f'link_skip:{article_id}', update_id=3)
+    _press(FRIEND, f'link_skip:{article_id}', update_id=3, message_id=_picker_id())
 
     assert tmp_db.get_article_by_id(article_id) is not None
     assert FRIEND not in bot_module.pending_article_links
@@ -339,11 +344,12 @@ def test_link_skip_deletes_own_newly_created_row(tg, tmp_db, fake):
     _send(FRIEND, 'https://habr.com/ru/articles/55/')
     article_id = tmp_db.get_article_by_habr_id(55)['id']
 
-    _press(FRIEND, f'link_skip:{article_id}')
+    message_id = _picker_id()
+    _press(FRIEND, f'link_skip:{article_id}', message_id=message_id)
 
     assert tmp_db.get_article_by_id(article_id) is None
     assert FRIEND not in bot_module.pending_article_links
-    assert ('edit_message_text', (bot_module.MSG_LINK_SKIPPED,), {'chat_id': FRIEND, 'message_id': 11}) in tg
+    assert ('edit_message_text', (bot_module.MSG_LINK_SKIPPED,), {'chat_id': FRIEND, 'message_id': message_id}) in tg
 
 
 @pytest.mark.parametrize('case', ['stale_id', 'foreign_idea', 'bare', 'garbage_id'])
@@ -351,7 +357,7 @@ def test_link_skip_stale_id_or_foreign_idea_link_not_deleted(tg, tmp_db, fake, c
     tmp_db.create_idea('Idea', None, FRIEND)
     _send(FRIEND, 'https://habr.com/ru/articles/56/')
     article_id = tmp_db.get_article_by_habr_id(56)['id']
-    assert bot_module.pending_article_links[FRIEND]['created_now'] is True
+    assert bot_module.pending_article_links[FRIEND][_picker_id()].created_now is True
     data = {
         'stale_id': f'link_skip:{article_id + 1}',
         'foreign_idea': f'link_skip:{article_id}',
@@ -364,7 +370,7 @@ def test_link_skip_stale_id_or_foreign_idea_link_not_deleted(tg, tmp_db, fake, c
         habr_store.record_view(OWNER, 56, 'link')
         assert tmp_db.link_article_to_idea(article_id, owner_idea, OWNER) is True
 
-    _press(FRIEND, data)
+    _press(FRIEND, data, message_id=_picker_id())
 
     assert tmp_db.get_article_by_id(article_id) is not None
     assert FRIEND not in bot_module.pending_article_links
@@ -383,7 +389,7 @@ def test_toggle_rerender_keeps_article_id_on_skip(tg, tmp_db, fake):
     article_id = tmp_db.get_article_by_habr_id(57)['id']
     tg.clear()
 
-    _press(FRIEND, f'toggle_link:{idea}')
+    _press(FRIEND, f'toggle_link:{idea}', message_id=_picker_id())
 
     edits = [s for s in tg if s[0] == 'edit_message_reply_markup']
     assert f'link_skip:{article_id}' in _buttons(edits[0][2]['reply_markup'])
@@ -476,11 +482,10 @@ def test_deliver_outcome_sends_same_messages_without_regeneration(tg, tmp_db, fa
     texts = _texts(tg, FRIEND)
     assert texts == outcome.messages + [bot_module.MSG_LINK_SELECT_IDEAS]
     assert fake.calls == calls_before and fake.model_checks == checks_before
-    assert bot_module.pending_article_links[FRIEND] == {
-        'article_id': outcome.article_id, 'selected_ideas': set(), 'created_now': False,
-    }
+    state = bot_module.pending_article_links[FRIEND][_picker_id()]
+    assert state.article_id == outcome.article_id and not state.selected and not state.created_now
 
-    _press(FRIEND, f'link_skip:{outcome.article_id}')
+    _press(FRIEND, f'link_skip:{outcome.article_id}', message_id=_picker_id())
     assert tmp_db.get_article_by_id(outcome.article_id) is not None
 
 

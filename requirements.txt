@@ -1,6 +1,6 @@
 beautifulsoup4==4.14.3
 openai==2.15.0
 ollama==0.6.1
-pyTelegramBotAPI==4.26.0
+pyTelegramBotAPI==4.38.1
 python-dotenv==1.2.1
 requests==2.32.5

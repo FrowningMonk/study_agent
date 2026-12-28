@@ -183,10 +183,9 @@ STRANGER = 2000
 FRIEND = 3000
 
 # Per-user session dicts of bot.py, replaced with fresh ones for every test
-_SESSION_STATES = ('pending_model_selection', 'pending_article_links', 'pending_reassign',
-                   'pending_assign_list', 'pending_md_generation', 'pending_cache_urls')
+_SESSION_STATES = ('pending_model_selection', 'pending_article_links', 'pending_md_generation', 'pending_cache_urls')
 
-_RECORDED_METHODS = ('send_message', 'answer_callback_query', 'edit_message_text', 'reply_to',
+_RECORDED_METHODS = ('send_message', 'send_rich_message', 'answer_callback_query', 'edit_message_text', 'reply_to',
                      'set_my_commands', 'send_chat_action', 'delete_message', 'edit_message_reply_markup')
 
 
@@ -199,11 +198,12 @@ class _Sent:
 
 @pytest.fixture
 def tg(tmp_db, monkeypatch):
-    """Bot without network or threads. Returns the list of (name, args, kwargs) calls it made."""
+    """Classic delivery without network or threads. Rich UI tests use rich_tg."""
     import bot as bot_module
     sent: list[tuple[str, tuple, dict]] = []
     ids = itertools.count(1000)
     b = bot_module.bot
+    monkeypatch.setattr(bot_module, 'RICH_MESSAGES', False)
 
     def recorder(name):
         def record(*a, **kw):
@@ -222,6 +222,13 @@ def tg(tmp_db, monkeypatch):
     yield sent
     for chat_id in (STRANGER, FRIEND, bot_module.OWNER_ID):
         b.clear_step_handler_by_chat_id(chat_id)
+
+
+@pytest.fixture
+def rich_tg(tg, monkeypatch):
+    import bot
+    monkeypatch.setattr(bot, 'RICH_MESSAGES', True)
+    return tg
 
 
 def _buttons(markup) -> list[str]:
@@ -245,7 +252,7 @@ def _message_update(user_id: int, text: str, chat_type: str = 'private', update_
     })
 
 
-def _callback_update(user_id: int, data: str, update_id: int = 2) -> types.Update:
+def _callback_update(user_id: int, data: str, update_id: int = 2, message_id: int = 11) -> types.Update:
     return types.Update.de_json({
         'update_id': update_id,
         'callback_query': {
@@ -254,7 +261,7 @@ def _callback_update(user_id: int, data: str, update_id: int = 2) -> types.Updat
             'chat_instance': 'x',
             'data': data,
             'message': {
-                'message_id': 11,
+                'message_id': message_id,
                 'date': 0,
                 'chat': {'id': user_id, 'type': 'private'},
                 'text': 'old',

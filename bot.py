@@ -30,6 +30,7 @@ Example:
 
 import os
 import re
+import secrets
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -57,6 +58,7 @@ import habr_api
 import habr_backfill
 import habr_store
 import hubs
+import telegram_ui as ui
 from summarizer import (
     DEFAULT_MODEL, DEFAULT_PROVIDER, check_model_availability, check_providers_status,
     DEFAULT_MD_MODEL, DEFAULT_MD_PROVIDER,
@@ -66,20 +68,19 @@ import access
 from access import Gate, DecideOutcome, RequestOutcome
 from database import (
     init_db,
-    get_article_by_id,
     get_article_by_url,
     get_article_by_habr_id,
-    is_article_linked_to_other_users_idea,
+    get_readable_article,
+    move_article,
+    catalog_page,
     create_idea,
     get_user_ideas,
     get_idea_by_id,
     update_idea,
     delete_idea,
-    delete_article,
+    delete_unlinked_article,
     link_article_to_idea,
     unlink_article_from_idea,
-    get_articles_by_idea,
-    get_user_articles,
     get_ideas_by_article,
     get_idea_md,
     update_idea_md,
@@ -96,6 +97,7 @@ __all__ = ['bot', 'main']
 TELEGRAM_TOKEN: str | None = os.getenv('TELEGRAM_BOT_TOKEN')
 
 # Константы Telegram
+RICH_MESSAGES = os.getenv('TELEGRAM_RICH_MESSAGES', '1').strip().lower() not in ('0', 'false', 'off', 'no')
 TELEGRAM_MAX_MESSAGE_LENGTH = 4096  # Максимальная длина одного сообщения в Telegram
 MESSAGE_CHUNK_SIZE = 4000  # Размер части при разбивке длинных сообщений (оставляем запас)
 
@@ -121,17 +123,17 @@ PROVIDER_DISPLAY: dict[str, str] = {
 # Сообщения
 MSG_START: str = """👋 Привет!
 
-Я пока не знаю что я такое и зачем.
-Но мне дали возможность парсить страницы из источников и пересказывать их содержание.
+Я Study Agent. Присылай статьи, а я помогу решить, какие стоит прочитать и сохранить.
 
 🔧 Как использовать:
 1. Отправь ссылку
-2. Подожди 30-60 секунд
-3. Я расскажу о чем ссылка.
+2. Прочитай конспект и полезные замечания из комментариев
+3. Нажми «В идеи», чтобы сохранить статью по темам
 
 💡 Идеи:
 • /new_idea — создать новую идею
 • /ideas — посмотреть свои идеи
+• /articles — открыть каталог статей
 
 📰 Хабр:
 • /subscribe — подписаться на хабы
@@ -185,8 +187,7 @@ MSG_DUPLICATE_FOUND = "📦 Эта статья уже обработана.\n\n
 MSG_IDEA_ASK_NAME = "Пришли название своей идеи."
 MSG_IDEA_ASK_DESCRIPTION = "Теперь пришли описание для этой идеи (можно использовать Markdown)."
 MSG_IDEA_CREATED = "Идея '{name}' успешно создана!"
-MSG_IDEAS_EMPTY = "У тебя пока нет идей."
-MSG_IDEAS_TITLE = "Твои идеи:"
+MSG_IDEAS_EMPTY = "Пока нет идей. Создай первую через /new_idea."
 MSG_IDEA_NOT_FOUND = "Идея не найдена или доступ к ней запрещён."
 MSG_IDEA_CONFIRM_DELETE = "Ты уверен, что хочешь удалить эту идею? Нажми 'Да' для подтверждения."
 MSG_IDEA_DELETED = "Идея удалена."
@@ -196,17 +197,13 @@ MSG_IDEA_UPDATED = "Идея '{name}' успешно обновлена!"
 MSG_LINK_SELECT_IDEAS = "Выбери идеи для привязки статьи (можно несколько):"
 MSG_LINK_DONE = "Статья привязана к идеям: {ideas}"
 MSG_LINK_SKIPPED = "Статья не привязана ни к одной идее."
-MSG_IDEA_ARTICLES_TITLE = "Статьи, привязанные к идее «{name}»:"
-MSG_IDEA_NO_ARTICLES = "К этой идее пока не привязано ни одной статьи."
 MSG_ARTICLE_UNLINKED = "Статья отвязана от идеи."
 MSG_ARTICLES_EMPTY = "В базе нет статей."
-MSG_ARTICLES_TITLE = "Все статьи ({count}):"
 MSG_REASSIGN_SELECT = "Выбери идеи для переноса статьи (можно несколько):"
 MSG_REASSIGN_DONE = "Статья перенесена."
 MSG_REASSIGN_CANCELLED = "Перенос отменен."
 MSG_REASSIGN_NO_IDEAS = "Нет других идей для переноса."
 MSG_ASSIGN_SELECT = "Выбери идеи для привязки статьи (можно несколько):"
-MSG_ASSIGN_DONE = "Статья привязана."
 MSG_ASSIGN_CANCELLED = "Привязка отменена."
 MSG_ASSIGN_NO_IDEAS = "Нет идей. Создай идею: /new_idea"
 MSG_GENERATE_MD = "Генерирую описание идеи..."
@@ -453,49 +450,54 @@ def get_user_md_model(user_id: int) -> tuple[str, str]:
     return DEFAULT_MD_MODEL, DEFAULT_MD_PROVIDER
 
 
-def create_cache_keyboard(url: str) -> types.InlineKeyboardMarkup:
-    """
-    Создает inline-клавиатуру для выбора действия при дубликате.
-
-    Args:
-        url: URL статьи для передачи в callback_data
-
-    Returns:
-        InlineKeyboardMarkup с кнопками выбора действия
-    """
+def create_cache_keyboard(offer_id: str) -> types.InlineKeyboardMarkup:
+    """Каждое предложение открыть конспект действует один раз в своём чате."""
     keyboard = types.InlineKeyboardMarkup(row_width=1)
-
-    # Кодируем URL для callback_data (ограничение 64 байта)
-    # Используем хеш URL для идентификации
-    url_hash = str(hash(url))[-10:]
-
     show_btn = types.InlineKeyboardButton(
         text='📦 Показать сохранённый',
-        callback_data=f'cache:show:{url_hash}',
+        callback_data=f'cache:show:{offer_id}', style='primary',
     )
     regen_btn = types.InlineKeyboardButton(
         text='🔄 Сгенерировать заново',
-        callback_data=f'cache:regen:{url_hash}',
+        callback_data=f'cache:regen:{offer_id}',
     )
     keyboard.add(show_btn, regen_btn)
     return keyboard
 
 
-# Временное хранилище URL по хешу (для callback)
-pending_cache_urls: dict[str, str] = {}
+pending_cache_urls: dict[int, dict[str, str]] = {}
 
-# Хранилище состояния multiselect для привязки статей к идеям
-# Формат: {user_id: {'article_data': dict, 'summary': str, 'model': str, 'selected_ideas': set[int]}}
-pending_article_links: dict[int, dict] = {}
 
-LINK_SKIP_CALLBACK = 'link_skip'
-_LINK_SKIP_ID_RE = re.compile(r'link_skip:([0-9]{1,12})')
+@dataclass
+class IdeaSelection:
+    """One keyboard in a private chat. Only the original offer can discard a fresh article."""
+    article_id: int
+    created_now: bool = False
+    embedded: bool = False
+    source_idea_id: int | None = None
+    selected: set[int] = field(default_factory=set)
+    original: set[int] = field(default_factory=set)
+    page: int = 0
+    lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
-# Хранилище состояния перепривязки статей
-pending_reassign: dict[int, dict] = {}
+    def load_links(self, user_id: int) -> None:
+        self.original = {i['id'] for i in get_ideas_by_article(self.article_id, user_id)}
+        self.selected = self.original.copy()
 
-# Хранилище состояния привязки из общего списка статей
-pending_assign_list: dict[int, dict] = {}
+
+# The private chat ID is the user ID. Never fall back to the last offer for this user.
+pending_article_links: dict[int, dict[int, IdeaSelection]] = {}
+_picker_lock = threading.Lock()
+MAX_OPEN_PICKERS = 32
+
+
+def _remember_picker(user_id: int, message_id: int, state: IdeaSelection) -> None:
+    with _picker_lock:
+        sessions = pending_article_links.setdefault(user_id, {})
+        sessions[message_id] = state
+        while len(sessions) > MAX_OPEN_PICKERS:
+            sessions.pop(next(iter(sessions)))
+
 
 # Хранилище состояния генерации .md идей
 pending_md_generation: dict[int, dict] = {}
@@ -521,78 +523,36 @@ def create_provider_keyboard(purpose: str) -> types.InlineKeyboardMarkup:
     return keyboard
 
 
-def create_link_ideas_keyboard(
-    ideas: list[dict],
-    selected_ids: set[int],
-    article_id: int,
-) -> types.InlineKeyboardMarkup:
-    """
-    Создаёт inline-клавиатуру для multiselect привязки к идеям.
-
-    Args:
-        ideas: список идей пользователя
-        selected_ids: множество ID уже выбранных идей
-        article_id: article the offer is about; carried by the skip button (Decision 20)
-
-    Returns:
-        InlineKeyboardMarkup с toggle-кнопками идей
-    """
-    keyboard = types.InlineKeyboardMarkup(row_width=1)
-
-    for idea in ideas:
-        idea_id = idea['id']
-        is_selected = idea_id in selected_ids
-        prefix = "✅ " if is_selected else "⬜ "
-        button = types.InlineKeyboardButton(
-            text=f"{prefix}{idea['name'][:40]}",
-            callback_data=f"toggle_link:{idea_id}",
-        )
-        keyboard.add(button)
-
-    # Кнопки "Готово" и "Не привязывать"
-    done_btn = types.InlineKeyboardButton(
-        text="✔️ Готово",
-        callback_data="link_done",
-    )
-    skip_btn = types.InlineKeyboardButton(
-        text="❌ Не привязывать",
-        callback_data=f"{LINK_SKIP_CALLBACK}:{article_id}",
-    )
-    keyboard.row(done_btn, skip_btn)
-
+def _summary_keyboard(article_id: int, created_now: bool, label: str = 'В идеи'):
+    keyboard = types.InlineKeyboardMarkup()
+    row = [ui.Action(label, f'open_links:{article_id}', 'success').inline()]
+    if created_now:
+        row.append(ui.Action('Не сохранять', f'link_skip:{article_id}', 'danger').inline())
+    keyboard.row(*row)
     return keyboard
 
 
-def create_assign_list_keyboard(
-    ideas: list[dict],
-    selected_ids: set[int],
-) -> types.InlineKeyboardMarkup:
-    """Клавиатура multiselect для привязки статьи из общего списка."""
-    keyboard = types.InlineKeyboardMarkup(row_width=1)
-    for idea in ideas:
-        prefix = "V " if idea['id'] in selected_ids else "_ "
-        keyboard.add(types.InlineKeyboardButton(
-            text=f"{prefix}{idea['name'][:40]}",
-            callback_data=f"toggle_assign_list:{idea['id']}",
-        ))
-    done_btn = types.InlineKeyboardButton(text="Готово", callback_data="assign_list_done")
-    cancel_btn = types.InlineKeyboardButton(text="Отмена", callback_data="assign_list_cancel")
-    keyboard.row(done_btn, cancel_btn)
-    return keyboard
-
-
-def create_reassign_keyboard(ideas: list[dict], selected_ids: set[int]) -> types.InlineKeyboardMarkup:
-    """Клавиатура multiselect для перепривязки."""
-    keyboard = types.InlineKeyboardMarkup(row_width=1)
-    for idea in ideas:
-        prefix = "V " if idea['id'] in selected_ids else "_ "
-        keyboard.add(types.InlineKeyboardButton(
-            text=f"{prefix}{idea['name'][:40]}",
-            callback_data=f"toggle_reassign:{idea['id']}",
-        ))
-    done_btn = types.InlineKeyboardButton(text="Готово", callback_data="reassign_done")
-    cancel_btn = types.InlineKeyboardButton(text="Отмена", callback_data="reassign_cancel")
-    keyboard.row(done_btn, cancel_btn)
+def _idea_keyboard(ideas: list[dict], state: IdeaSelection):
+    keyboard = types.InlineKeyboardMarkup()
+    ideas = [i for i in ideas if i['id'] != state.source_idea_id]
+    state.page = max(0, min(state.page, (len(ideas) - 1) // ui.PICKER_SIZE))
+    start = state.page * ui.PICKER_SIZE
+    for idea in ideas[start:start + ui.PICKER_SIZE]:
+        chosen = idea['id'] in state.selected
+        label = ('✓ ' if chosen else '') + ui.compact(idea['name'], 40)
+        keyboard.row(ui.Action(label, f"toggle_link:{idea['id']}", 'success' if chosen else None).inline())
+    nav = []
+    if start:
+        nav.append(ui.Action('‹ Назад', f'link_page:{state.page - 1}').inline())
+    if start + ui.PICKER_SIZE < len(ideas):
+        nav.append(ui.Action('Дальше ›', f'link_page:{state.page + 1}').inline())
+    if nav:
+        keyboard.row(*nav)
+    done = 'Готово' + (f' · {len(state.selected)}' if state.selected else '')
+    cancel = ui.Action('Отмена', 'link_cancel')
+    if state.created_now and not state.embedded:
+        cancel = ui.Action('Не сохранять', f'link_skip:{state.article_id}', 'danger')
+    keyboard.row(ui.Action(done, 'link_done', 'success').inline(), cancel.inline())
     return keyboard
 
 
@@ -635,7 +595,7 @@ def _auto_generate_md(
     keyboard = types.InlineKeyboardMarkup(row_width=2)
     keyboard.row(
         types.InlineKeyboardButton(
-            text="Утвердить", callback_data=f"approve_md:{idea_id}",
+            text="Утвердить", callback_data=f"approve_md:{idea_id}", style="success",
         ),
         types.InlineKeyboardButton(
             text="Замечания", callback_data=f"revise_md:{idea_id}",
@@ -645,67 +605,35 @@ def _auto_generate_md(
 
 
 def _offer_link_to_ideas(chat_id: int, user_id: int, article_id: int, created_now: bool = False) -> None:
-    """
-    Предлагает пользователю привязать статью к идеям.
-
-    Показывает multiselect клавиатуру если у пользователя есть идеи.
-    `created_now` means the row was inserted in this same flow; only then may
-    "Не привязывать" delete it (Decision 20).
-    """
     ideas = get_user_ideas(user_id)
-
-    if not ideas:
-        # У пользователя нет идей — не показываем выбор
-        return
-
-    # Инициализируем состояние multiselect
-    pending_article_links[user_id] = {
-        'article_id': article_id,
-        'selected_ideas': set(),
-        'created_now': created_now,
-    }
-
-    keyboard = create_link_ideas_keyboard(ideas, set(), article_id)
-    bot.send_message(chat_id, MSG_LINK_SELECT_IDEAS, reply_markup=keyboard)
+    if ideas:
+        state = IdeaSelection(article_id, created_now)
+        sent = bot.send_message(chat_id, MSG_LINK_SELECT_IDEAS, reply_markup=_idea_keyboard(ideas, state))
+        _remember_picker(user_id, sent.message_id, state)
 
 
 def split_long_message(text: str, chunk_size: int = MESSAGE_CHUNK_SIZE) -> list[str]:
     """
     Splits text into the chunks send_long_message sends.
 
-    Paragraphs (double newline) are packed into chunks of at most chunk_size;
-    a single paragraph longer than chunk_size stays one chunk (as before).
+    Prefer paragraph boundaries and split unbroken paragraphs if necessary.
     """
-    # Простой случай - весь текст влезает в одно сообщение
+    if chunk_size < 1:
+        raise ValueError('chunk_size must be positive')
     if len(text) <= chunk_size:
         return [text]
-    chunks: list[str] = []
-
-    # Разбиваем на параграфы
-    paragraphs = text.split('\n\n')
-    current_chunk = ''
-    PARAGRAPH_SEPARATOR = '\n\n'
-
-    for paragraph in paragraphs:
-        # Проверяем, поместится ли параграф в текущую часть
-        separator_length = len(PARAGRAPH_SEPARATOR) if current_chunk else 0
-        would_fit = len(current_chunk) + separator_length + len(paragraph) <= chunk_size
-
-        if would_fit:
-            # Добавляем параграф к текущей части
-            if current_chunk:
-                current_chunk += PARAGRAPH_SEPARATOR + paragraph
-            else:
-                current_chunk = paragraph
+    chunks = []
+    pos = 0
+    while len(text) - pos > chunk_size:
+        end = text.rfind('\n\n', pos, pos + chunk_size + 2)
+        if end > pos:
+            chunks.append(text[pos:end])
+            pos = end + 2
         else:
-            # Текущая часть заполнена - отправляем и начинаем новую
-            if current_chunk:
-                chunks.append(current_chunk)
-            current_chunk = paragraph
-
-    # Отправляем последнюю часть
-    if current_chunk:
-        chunks.append(current_chunk)
+            chunks.append(text[pos:pos + chunk_size])
+            pos += chunk_size
+    if pos < len(text):
+        chunks.append(text[pos:])
     return chunks
 
 
@@ -772,18 +700,18 @@ def handle_help(message: telebot.types.Message) -> None:
 def _decision_keyboard(user_id: int, status: str) -> types.InlineKeyboardMarkup:
     """Кнопки смены статуса: для заявки — оба варианта, иначе — противоположный текущему."""
     approve_btn = types.InlineKeyboardButton(
-        text=BTN_ACCESS_APPROVE, callback_data=access.decision_callback(user_id, True),
+        text=BTN_ACCESS_APPROVE, style="success", callback_data=access.decision_callback(user_id, True),
     )
     keyboard = types.InlineKeyboardMarkup(row_width=2)
     if status == 'approved':
         keyboard.add(types.InlineKeyboardButton(
-            text=BTN_ACCESS_REVOKE, callback_data=access.decision_callback(user_id, False),
+            text=BTN_ACCESS_REVOKE, style="danger", callback_data=access.decision_callback(user_id, False),
         ))
     elif status == 'rejected':
         keyboard.add(approve_btn)
     else:
         keyboard.row(approve_btn, types.InlineKeyboardButton(
-            text=BTN_ACCESS_REJECT, callback_data=access.decision_callback(user_id, False),
+            text=BTN_ACCESS_REJECT, style="danger", callback_data=access.decision_callback(user_id, False),
         ))
     return keyboard
 
@@ -791,8 +719,10 @@ def _decision_keyboard(user_id: int, status: str) -> types.InlineKeyboardMarkup:
 def _forget_user_state(user_id: int) -> None:
     """Сбрасывает незавершённые диалоги пользователя при любом решении владельца."""
     bot.clear_step_handler_by_chat_id(user_id)
-    for state in (pending_model_selection, pending_article_links, pending_reassign,
-                  pending_assign_list, pending_md_generation):
+    with _picker_lock:
+        pending_article_links.pop(user_id, None)
+        pending_cache_urls.pop(user_id, None)
+    for state in (pending_model_selection, pending_md_generation):
         state.pop(user_id, None)
 
 
@@ -907,7 +837,7 @@ def handle_wipe(message: telebot.types.Message) -> None:
         return
     keyboard = types.InlineKeyboardMarkup(row_width=1)
     keyboard.add(
-        types.InlineKeyboardButton(text=BTN_WIPE_CONFIRM, callback_data=WIPE_CONFIRM_CALLBACK),
+        types.InlineKeyboardButton(text=BTN_WIPE_CONFIRM, style="danger", callback_data=WIPE_CONFIRM_CALLBACK),
         types.InlineKeyboardButton(text=BTN_WIPE_CANCEL, callback_data=WIPE_CANCEL_CALLBACK),
     )
     bot.send_message(message.chat.id, MSG_WIPE_CONFIRM.format(count=count), reply_markup=keyboard)
@@ -931,8 +861,9 @@ def handle_wipe_decision(call: telebot.types.CallbackQuery) -> None:
         bot.edit_message_text(MSG_ERROR.format(error=_error_text(e)), call.message.chat.id, call.message.message_id)
         return
     # Незавершённые диалоги ссылаются на удалённые статьи — сбрасываем у всех
-    for state in (pending_article_links, pending_reassign, pending_assign_list, pending_cache_urls):
-        state.clear()
+    with _picker_lock:
+        pending_article_links.clear()
+        pending_cache_urls.clear()
     logger.info('Владелец удалил все статьи: %d', deleted)
     bot.edit_message_text(MSG_WIPE_DONE.format(count=deleted), call.message.chat.id, call.message.message_id)
 
@@ -1053,25 +984,19 @@ def process_model_name_input(message: telebot.types.Message, user_id: int) -> No
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('cache:'))
 def handle_cache_callback(call: telebot.types.CallbackQuery) -> None:
-    """
-    Обрабатывает выбор действия при дубликате.
-
-    Callback data имеет формат: "cache:show:url_hash" или "cache:regen:url_hash"
-    """
+    """Consume only the caller's own offer, even for repeated copies of one URL."""
     user_id = call.from_user.id
-    parts = call.data.split(':')
-    action = parts[1]
-    url_hash = parts[2]
-
-    # Получаем URL из временного хранилища
-    url = pending_cache_urls.get(url_hash)
+    match = re.fullmatch(r'cache:(show|regen):([a-f0-9]{16})', call.data)
+    with _picker_lock:
+        offers = pending_cache_urls.get(user_id, {})
+        url = offers.pop(match[2], None) if match else None
+        if not offers:
+            pending_cache_urls.pop(user_id, None)
     if not url:
         bot.answer_callback_query(call.id, 'Ссылка устарела, отправьте заново')
         return
 
-    model, provider = get_user_model(user_id)
-
-    if action == 'show':
+    if match[1] == 'show':
         # Показать сохранённый конспект (Habr: the earliest row for the habr_id)
         cached = _find_cached_article(url)
         summary = cached['summary'] if cached else None
@@ -1081,15 +1006,13 @@ def handle_cache_callback(call: telebot.types.CallbackQuery) -> None:
                 chat_id=call.message.chat.id,
                 message_id=call.message.message_id,
             )
-            send_long_message(call.message.chat.id, summary)
+            _send_saved_summary(call.message.chat.id, user_id, cached, plain_header='')
             bot.answer_callback_query(call.id, 'Показан сохранённый конспект')
         else:
             bot.answer_callback_query(call.id, 'Конспект не найден')
-        # Очищаем временное хранилище
-        pending_cache_urls.pop(url_hash, None)
-
-    elif action == 'regen':
+    else:
         # Сгенерировать заново
+        model, provider = get_user_model(user_id)
         bot.edit_message_text(
             '🔄 Генерирую заново...',
             chat_id=call.message.chat.id,
@@ -1126,21 +1049,17 @@ def handle_cache_callback(call: telebot.types.CallbackQuery) -> None:
                 return
 
             summary, article_data = result
-            save_article_to_db(article_data, summary, model, user_id, url)
-
-            header = f'🔄 Перегенерировано!\nМодель: {model} ({provider})\n\n'
-            if len(header) + len(summary) <= TELEGRAM_MAX_MESSAGE_LENGTH:
-                bot.send_message(call.message.chat.id, header + summary)
-            else:
-                bot.send_message(call.message.chat.id, f'🔄 Перегенерировано! Модель: {model} ({provider})')
-                send_long_message(call.message.chat.id, summary)
+            article_id = save_article_to_db(article_data, summary, model, user_id, url)
+            outcome = _summary_outcome(
+                article_id, article_data.get('title'), url, summary, f'{model} · {provider}',
+                f'🔄 Перегенерировано!\nМодель: {model} ({provider})\n\n',
+                f'🔄 Перегенерировано! Модель: {model} ({provider})',
+            )
+            _send_result(call.message.chat.id, user_id, outcome, offer_plain=False)
 
         except Exception as e:
             bot.send_message(call.message.chat.id, MSG_ERROR.format(error=_error_text(e)))
             logger.error('Ошибка перегенерации для %s: %s', user_id, e)
-
-        # Очищаем временное хранилище
-        pending_cache_urls.pop(url_hash, None)
 
 
 # ========================
@@ -1148,164 +1067,131 @@ def handle_cache_callback(call: telebot.types.CallbackQuery) -> None:
 # ========================
 
 
-@bot.callback_query_handler(func=lambda call: call.data.startswith('toggle_link:'))
-def handle_toggle_link(call: telebot.types.CallbackQuery) -> None:
-    """
-    Обрабатывает toggle выбора идеи в multiselect.
-
-    Callback data формат: toggle_link:{idea_id}
-    """
-    user_id = call.from_user.id
-    idea_id = int(call.data.split(':')[1])
-
-    # Проверяем наличие активной сессии
-    if user_id not in pending_article_links:
-        bot.answer_callback_query(call.id, "Сессия истекла, отправь статью заново")
+@bot.callback_query_handler(func=lambda call: call.data.startswith('open_links:'))
+def handle_open_links(call: types.CallbackQuery) -> None:
+    user_id, message_id = call.from_user.id, call.message.message_id
+    match = re.fullmatch(r'open_links:([1-9][0-9]{0,17})', call.data)
+    if not match or not get_readable_article(int(match[1]), user_id):
+        _answer(call, 'Статья недоступна')
         return
-
-    # Сразу отвечаем на callback, чтобы убрать "часики"
-    bot.answer_callback_query(call.id)
-
-    session = pending_article_links[user_id]
-    selected = session['selected_ideas']
-
-    # Toggle состояния
-    if idea_id in selected:
-        selected.discard(idea_id)
-    else:
-        selected.add(idea_id)
-
-    # Обновляем клавиатуру
-    try:
-        ideas = get_user_ideas(user_id)
-        keyboard = create_link_ideas_keyboard(ideas, selected, session['article_id'])
-
-        bot.edit_message_reply_markup(
-            chat_id=call.message.chat.id,
-            message_id=call.message.message_id,
-            reply_markup=keyboard,
-        )
-    except Exception as e:
-        logger.error('Ошибка toggle_link для %s: %s', user_id, e)
-
-
-@bot.callback_query_handler(func=lambda call: call.data == 'link_done')
-def handle_link_done(call: telebot.types.CallbackQuery) -> None:
-    """
-    Обрабатывает завершение выбора идей — сохраняет привязки.
-    """
-    user_id = call.from_user.id
-
-    if user_id not in pending_article_links:
-        bot.answer_callback_query(call.id, "Сессия истекла")
+    article_id = int(match[1])
+    ideas = get_user_ideas(user_id)
+    if not ideas:
+        _answer(call, 'Сначала создай идею через /new_idea')
         return
+    with _picker_lock:
+        state = pending_article_links.get(user_id, {}).get(message_id)
+    if state is None:
+        # A saved summary can be reopened after a restart, without deletion rights.
+        state = IdeaSelection(article_id, embedded=True)
+        _remember_picker(user_id, message_id, state)
+    if not state.embedded or state.article_id != article_id:
+        _answer(call, feed.TEXT_STALE_BUTTON)
+        return
+    with state.lock:
+        state.load_links(user_id)
+        _answer(call)
+        _edit_picker(call, _idea_keyboard(ideas, state))
 
-    # Сразу отвечаем на callback, чтобы убрать "часики" в Telegram
-    bot.answer_callback_query(call.id)
 
-    session = pending_article_links[user_id]
-    article_id = session['article_id']
-    selected_ideas = session['selected_ideas']
-
+def _edit_picker(call, keyboard) -> None:
     try:
-        if not selected_ideas:
-            # Ничего не выбрано
-            bot.edit_message_text(
-                MSG_LINK_SKIPPED,
-                chat_id=call.message.chat.id,
-                message_id=call.message.message_id,
-            )
+        bot.edit_message_reply_markup(chat_id=call.message.chat.id, message_id=call.message.message_id,
+                                      reply_markup=keyboard)
+    except Exception as exc:
+        logger.warning('Не удалось обновить выбор идей: %s', _error_text(exc))
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith(('toggle_link:', 'link_page:', 'link_skip:'))
+                            or call.data in ('link_done', 'link_skip', 'link_cancel'))
+def handle_link_action(call: types.CallbackQuery) -> None:
+    """Never use a different message's selection, even for old buttons or repeated clicks."""
+    user_id, message_id = call.from_user.id, call.message.message_id
+    with _picker_lock:
+        state = pending_article_links.get(user_id, {}).get(message_id)
+    if state is None:
+        _answer(call, feed.TEXT_STALE_BUTTON)
+        return
+    with state.lock:
+        with _picker_lock:
+            current = pending_article_links.get(user_id, {}).get(message_id)
+        if current is not state:
+            _answer(call, feed.TEXT_STALE_BUTTON)
+            return
+        if call.data.startswith(('toggle_link:', 'link_page:')):
+            match = re.fullmatch(r'(toggle_link|link_page):([0-9]{1,18})', call.data)
+            if not match:
+                _answer(call, feed.TEXT_STALE_BUTTON)
+                return
+            value = int(match[2])
+            ideas = get_user_ideas(user_id)
+            if match[1] == 'link_page':
+                state.page = value
+            elif value != state.source_idea_id and any(i['id'] == value for i in ideas):
+                state.selected.symmetric_difference_update({value})
+            else:
+                _answer(call, MSG_IDEA_NOT_FOUND)
+                return
+            _answer(call)
+            _edit_picker(call, _idea_keyboard(ideas, state))
+            return
+
+        with _picker_lock:
+            sessions = pending_article_links.get(user_id, {})
+            if sessions.get(message_id) is not state:
+                return
+            del sessions[message_id]
+            if not sessions:
+                pending_article_links.pop(user_id, None)
+        _answer(call)
+        _finish_selection(call, state)
+
+
+def _finish_selection(call: types.CallbackQuery, state: IdeaSelection) -> None:
+    user_id, article_id = call.from_user.id, state.article_id
+    result = MSG_LINK_SKIPPED
+    removed = False
+    try:
+        if call.data == 'link_done' and (state.selected or state.original):
+            if state.source_idea_id is not None:
+                moved = move_article(article_id, user_id, state.source_idea_id, state.selected)
+                result = MSG_REASSIGN_DONE if moved else 'Не удалось перенести. Проверь список идей.'
+            else:
+                # Only apply explicit differences. A second picker may have added a link.
+                for idea_id in state.selected - state.original:
+                    link_article_to_idea(article_id, idea_id, user_id)
+                if state.original - state.selected:
+                    current = {i['id'] for i in get_ideas_by_article(article_id, user_id)}
+                    if state.selected <= current:
+                        for idea_id in state.original - state.selected:
+                            unlink_article_from_idea(article_id, idea_id, user_id)
+                names = [i['name'] for i in get_ideas_by_article(article_id, user_id)]
+                if names:
+                    result = MSG_LINK_DONE.format(ideas=ui.compact(', '.join(names), 3500))
+        elif call.data == f'link_skip:{article_id}' and state.created_now:
+            removed = delete_unlinked_article(article_id, user_id)
+        elif state.source_idea_id is not None:
+            result = MSG_REASSIGN_CANCELLED
+        elif call.data == 'link_cancel':
+            result = MSG_ASSIGN_CANCELLED
+
+        if state.embedded:
+            if removed:
+                _edit_picker(call, None)
+                return
+            names = [i['name'] for i in get_ideas_by_article(article_id, user_id)]
+            label = '✓ ' + ui.compact(', '.join(names), 36) if names else 'В идеи'
+            fresh = state.created_now and call.data == 'link_cancel' and not names
+            if fresh:
+                _remember_picker(user_id, call.message.message_id, IdeaSelection(
+                    article_id, created_now=True, embedded=True,
+                ))
+            _edit_picker(call, _summary_keyboard(article_id, fresh, label))
         else:
-            # Сохраняем привязки
-            linked_names = []
-            for idea_id in selected_ideas:
-                success = link_article_to_idea(article_id, idea_id, user_id)
-                if success:
-                    idea = get_idea_by_id(idea_id, user_id)
-                    if idea:
-                        linked_names.append(idea['name'])
-
-            if linked_names:
-                bot.edit_message_text(
-                    MSG_LINK_DONE.format(ideas=", ".join(linked_names)),
-                    chat_id=call.message.chat.id,
-                    message_id=call.message.message_id,
-                )
-            else:
-                bot.edit_message_text(
-                    MSG_LINK_SKIPPED,
-                    chat_id=call.message.chat.id,
-                    message_id=call.message.message_id,
-                )
-    except Exception as e:
-        logger.error('Ошибка привязки статьи к идеям для %s: %s', user_id, e)
-        bot.send_message(call.message.chat.id, MSG_ERROR.format(error=_error_text(e)))
-    finally:
-        # Очищаем сессию в любом случае
-        pending_article_links.pop(user_id, None)
-
-
-def _parse_link_skip_id(data: str) -> int | None:
-    """Article id from `link_skip:{id}`; None for the legacy bare `link_skip` or anything malformed."""
-    match = _LINK_SKIP_ID_RE.fullmatch(data)
-    return int(match.group(1)) if match else None
-
-
-def _may_delete_on_skip(user_id: int, session: dict | None, callback_article_id: int | None) -> bool:
-    """Decision 20: delete only a row created in this flow by the caller and not linked to another user's idea."""
-    if not session or session.get('created_now') is not True:
-        return False
-    article_id = session.get('article_id')
-    if not article_id or callback_article_id != article_id:
-        return False
-    article = get_article_by_id(article_id)
-    if not article or article.get('user_id') != user_id:
-        return False
-    return not is_article_linked_to_other_users_idea(article_id, user_id)
-
-
-@bot.callback_query_handler(
-    func=lambda call: call.data == LINK_SKIP_CALLBACK or call.data.startswith(f'{LINK_SKIP_CALLBACK}:'),
-)
-def handle_link_skip(call: telebot.types.CallbackQuery) -> None:
-    """
-    Обрабатывает отказ от привязки статьи к идеям.
-
-    The row is deleted only under the Decision 20 conditions (see _may_delete_on_skip);
-    otherwise only the pending state is cleared.
-    """
-    user_id = call.from_user.id
-
-    # Сразу отвечаем на callback, чтобы убрать "часики"
-    bot.answer_callback_query(call.id)
-
-    session = pending_article_links.get(user_id)
-    callback_article_id = _parse_link_skip_id(call.data)
-    if session is None:
-        logger.warning('Сессия не найдена для user_id %s при link_skip', user_id)
-    else:
-        try:
-            if _may_delete_on_skip(user_id, session, callback_article_id):
-                article_id = session['article_id']
-                delete_article(article_id)
-                logger.info('Статья ID %s удалена из БД по запросу user_id %s', article_id, user_id)
-            else:
-                logger.info('link_skip without deletion: user_id=%s, article_id=%s, callback_id=%s',
-                            user_id, session.get('article_id'), callback_article_id)
-        except Exception as exc:
-            logger.error('Ошибка при удалении статьи для user_id %s: %s', user_id, exc)
-
-    try:
-        bot.edit_message_text(
-            MSG_LINK_SKIPPED,
-            chat_id=call.message.chat.id,
-            message_id=call.message.message_id,
-        )
-    except Exception as e:
-        logger.error('Ошибка link_skip для %s: %s', user_id, e)
-    finally:
-        # Очищаем сессию в любом случае
-        pending_article_links.pop(user_id, None)
+            bot.edit_message_text(result, chat_id=call.message.chat.id, message_id=call.message.message_id)
+    except Exception as exc:
+        logger.exception('Ошибка привязки статьи %s', article_id)
+        bot.send_message(call.message.chat.id, MSG_ERROR.format(error=_error_text(exc)))
 
 
 @dataclass
@@ -1321,6 +1207,7 @@ class SummaryOutcome:
     messages: list[str] = field(default_factory=list)
     error_text: str | None = None
     article_id: int | None = None
+    rich: types.InputRichMessage | None = None
 
 
 def _fetch_url(url: str) -> str:
@@ -1342,20 +1229,86 @@ def _find_cached_article(url: str) -> dict | None:
     return get_article_by_url(url)
 
 
-def _send_with_header(chat_id: int, full_header: str, short_header: str, summary: str) -> list[str]:
-    """Sends header+summary in one message if it fits, else a short header plus chunks; returns the texts."""
-    if len(full_header) + len(summary) <= TELEGRAM_MAX_MESSAGE_LENGTH:
-        text = full_header + summary
+def _try_rich(chat_id: int, rich: types.InputRichMessage, *, message_id=None, markup=None,
+              origin: feed.SummaryOrigin | None = None):
+    """Retry as text only after rejection. A timeout may already have delivered the message."""
+    try:
+        if message_id is not None:
+            return bot.edit_message_text(chat_id=chat_id, message_id=message_id, rich_message=rich,
+                                         reply_markup=markup)
+        reply = None
+        if origin:
+            reply = types.ReplyParameters(origin.message_id, allow_sending_without_reply=True)
+            if origin.next_callback:
+                # Do not mutate the payload shared by readers of different lists.
+                rich = ui.message([*rich.blocks, ui.actions([ui.Action('Следующий конспект ›', origin.next_callback)])])
+        return bot.send_rich_message(chat_id, rich, reply_markup=markup, reply_parameters=reply)
+    except telebot.apihelper.ApiTelegramException as exc:
+        description = exc.description.lower()
+        if exc.error_code == 400 and 'message is not modified' in description:
+            return True
+        if exc.error_code not in (400, 404) or any(
+            x in description for x in ('chat not found', 'message to edit not found', "can't be edited")
+        ):
+            raise
+        logger.warning('Telegram отклонил формат сообщения (%s), отправляю текст', exc.error_code)
+        return None
+
+
+def _send_list(chat_id: int, text: str, rows: list | None) -> None:
+    if RICH_MESSAGES and isinstance(rows, feed.ArticleRows):
+        if _try_rich(chat_id, ui.article_list(rows)) is not None:
+            return
+    bot.send_message(chat_id, text, reply_markup=_to_markup(rows) if rows else None)
+
+
+def _summary_outcome(article_id: int, title: str, url: str, summary: str, byline: str,
+                     header: str, short_header: str) -> SummaryOutcome:
+    if len(header) + len(summary) <= TELEGRAM_MAX_MESSAGE_LENGTH:
+        messages = [header + summary]
+    else:
+        messages = ([short_header] if short_header else []) + split_long_message(summary)
+    return SummaryOutcome(ok=True, article_id=article_id, messages=messages,
+                          rich=ui.summary(title, url, summary, byline) if RICH_MESSAGES else None)
+
+
+def _send_saved_summary(chat_id: int, user_id: int, article: dict, plain_header: str) -> None:
+    outcome = _summary_outcome(
+        article['id'], article.get('title'), article['url'], article.get('summary') or 'Конспекта пока нет.',
+        'Сохранённый конспект', plain_header, ui.compact(plain_header, 300),
+    )
+    _send_result(chat_id, user_id, outcome, offer_plain=False)
+
+
+def _send_result(chat_id: int, user_id: int, outcome: SummaryOutcome, *,
+                 created_now: bool = False, offer_plain: bool = True,
+                 origin: feed.SummaryOrigin | None = None) -> None:
+    if outcome.rich is not None:
+        # A cached GitHub or Infostart URL may belong to a different reader.
+        markup = None
+        if outcome.article_id and (created_now or get_readable_article(outcome.article_id, user_id)):
+            markup = _summary_keyboard(outcome.article_id, created_now)
+        sent = _try_rich(chat_id, outcome.rich, markup=markup, origin=origin)
+        if sent is not None:
+            if created_now and outcome.article_id:
+                _remember_picker(user_id, sent.message_id, IdeaSelection(
+                    outcome.article_id, created_now=True, embedded=True,
+                ))
+            return
+    for text in outcome.messages:
         bot.send_message(chat_id, text)
-        return [text]
-    bot.send_message(chat_id, short_header)
-    return [short_header] + send_long_message(chat_id, summary)
+    if outcome.article_id and offer_plain:
+        _safe_offer_link(chat_id, user_id, outcome.article_id, created_now=created_now)
 
 
 def _show_duplicate_keyboard(chat_id: int, url: str) -> None:
-    url_hash = str(hash(url))[-10:]
-    pending_cache_urls[url_hash] = url
-    bot.send_message(chat_id, MSG_DUPLICATE_FOUND, reply_markup=create_cache_keyboard(url))
+    offer_id = secrets.token_hex(8)
+    with _picker_lock:
+        offers = pending_cache_urls.setdefault(chat_id, {})
+        offers[offer_id] = url
+        while len(offers) > MAX_OPEN_PICKERS:
+            offers.pop(next(iter(offers)))
+    bot.send_message(chat_id, MSG_DUPLICATE_FOUND, reply_markup=create_cache_keyboard(offer_id))
 
 
 def _replace_status(chat_id: int, status_msg, text: str) -> None:
@@ -1386,8 +1339,8 @@ def _summarize_for_user(chat_id: int, user_id: int, target: int | str, source: s
 
     `target` is a Habr id (int) or a URL (str). Sequence: cache check, model check,
     status message, process_article (canonical URL for Habr), save_article_to_db,
-    summary message, idea-link offer. Everything is sent to `chat_id` with
-    send_message. Records no views; callers do. Scrape, generation and send errors
+    summary message, idea-link offer. Records no views; callers do.
+    Scrape, generation and send errors
     become ok=False with the error text shown to the user; only a wrong `target`
     type (programmer error) raises TypeError.
     """
@@ -1397,6 +1350,7 @@ def _summarize_for_user(chat_id: int, user_id: int, target: int | str, source: s
         url = habr_api.canonical_url(target)
     else:
         url = target
+    origin = feed.REGISTRY.origin(target, chat_id) if isinstance(target, int) else None
 
     status_msg = None
     try:
@@ -1407,12 +1361,12 @@ def _summarize_for_user(chat_id: int, user_id: int, target: int | str, source: s
                 _show_duplicate_keyboard(chat_id, url)
                 return SummaryOutcome(ok=True, article_id=cached['id'])
             if cached.get('summary'):
-                messages = _send_with_header(
-                    chat_id, f'📦 Сохранённый конспект:\nИсточник: {url}\n\n', '📦 Сохранённый конспект:',
-                    cached['summary'],
+                outcome = _summary_outcome(
+                    cached['id'], cached.get('title'), url, cached['summary'], 'Сохранённый конспект',
+                    f'📦 Сохранённый конспект:\nИсточник: {url}\n\n', '📦 Сохранённый конспект:',
                 )
-                _safe_offer_link(chat_id, user_id, cached['id'], created_now=False)
-                return SummaryOutcome(ok=True, messages=messages, article_id=cached['id'])
+                _send_result(chat_id, user_id, outcome, origin=origin)
+                return outcome
             # A cached row without a summary is regenerated rather than sent empty
 
         model, provider = get_user_model(user_id)
@@ -1446,25 +1400,22 @@ def _summarize_for_user(chat_id: int, user_id: int, target: int | str, source: s
         except Exception:
             pass
 
-        messages = _send_with_header(
-            chat_id,
+        outcome = _summary_outcome(
+            article_id, article_data.get('title'), url, summary, f'{model} · {provider}',
             f'Готово!\nМодель: {model} ({provider})\nИсточник: {url}\n\n',
             f'Готово! Модель: {model} ({provider})',
-            summary,
         )
+        _send_result(chat_id, user_id, outcome, created_now=created_now, origin=origin)
+        return outcome
     except Exception as e:
         error_text = MSG_ERROR.format(error=_error_text(e))
         _replace_status(chat_id, status_msg, error_text)
         logger.error('Ошибка обработки URL для %s: %s', user_id, _error_text(e))
         return SummaryOutcome(ok=False, error_text=error_text)
 
-    # Предлагаем привязать статью к идеям
-    if article_id:
-        _safe_offer_link(chat_id, user_id, article_id, created_now=created_now)
-    return SummaryOutcome(ok=True, messages=messages, article_id=article_id)
 
-
-def _deliver_outcome(chat_id: int, user_id: int, outcome: SummaryOutcome) -> None:
+def _deliver_outcome(chat_id: int, user_id: int, outcome: SummaryOutcome,
+                     origin: feed.SummaryOrigin | None = None) -> None:
     """Re-sends an outcome to another chat: no scrape, no LLM; the idea offer never allows deletion."""
     if not outcome.ok:
         if outcome.error_text:
@@ -1473,10 +1424,7 @@ def _deliver_outcome(chat_id: int, user_id: int, outcome: SummaryOutcome) -> Non
     if not outcome.messages:
         # Nothing was summarized (link-source duplicate keyboard): no offer without a summary
         return
-    for text in outcome.messages:
-        bot.send_message(chat_id, text)
-    if outcome.article_id:
-        _safe_offer_link(chat_id, user_id, outcome.article_id, created_now=False)
+    _send_result(chat_id, user_id, outcome, origin=origin)
 
 
 def _is_link_message(message: telebot.types.Message) -> bool:
@@ -1603,215 +1551,71 @@ def process_idea_description(message: telebot.types.Message, user_id: int, idea_
         logger.error('Ошибка создания идеи для %s: %s', user_id, e)
 
 
-@bot.message_handler(commands=['ideas'])
-def handle_ideas(message: telebot.types.Message) -> None:
-    """
-    Обрабатывает команду /ideas - показывает список идей пользователя.
-
-    Получает все идеи пользователя и отображает их в виде inline-клавиатуры.
-    """
-    user_id = message.from_user.id
-    ideas = get_user_ideas(user_id)
-
-    if not ideas:
-        bot.send_message(message.chat.id, MSG_IDEAS_EMPTY)
+def _show_screen(chat_id: int, screen: ui.Screen, message_id: int | None = None) -> None:
+    if RICH_MESSAGES and _try_rich(chat_id, screen.rich, message_id=message_id) is not None:
         return
-
-    # Создаём inline-клавиатуру со списком идей
-    keyboard = types.InlineKeyboardMarkup(row_width=1)
-
-    for idx, idea in enumerate(ideas, 1):
-        button = types.InlineKeyboardButton(
-            text=f"{idx}. {idea['name'][:50]}",  # Ограничиваем длину названия
-            callback_data=f"view_idea:{idea['id']}",
-        )
-        keyboard.add(button)
-
-    bot.send_message(message.chat.id, MSG_IDEAS_TITLE, reply_markup=keyboard)
-    
-
-@bot.message_handler(commands=['articles'])
-def handle_articles(message: telebot.types.Message) -> None:
-    """Показывает все статьи пользователя с привязками к идеям и кнопкой привязки."""
-    user_id = message.from_user.id
-    articles = get_user_articles(user_id)
-    if not articles:
-        bot.send_message(message.chat.id, MSG_ARTICLES_EMPTY)
-        return
-    # Формируем текст и inline-кнопки привязки
-    lines: list[str] = []
-    keyboard = types.InlineKeyboardMarkup(row_width=2)
-    for idx, art in enumerate(articles, 1):
-        ideas = get_ideas_by_article(art['id'], user_id)
-        idea_names = ", ".join(i['name'] for i in ideas) if ideas else "(без идеи)"
-        lines.append(f"{idx}. [{art['source']}] {art['title'][:50]}\n   Идеи: {idea_names}")
-        read_btn = types.InlineKeyboardButton(
-            text=f"📄 {idx}. Читать",
-            callback_data=f"show_summary:{art['id']}:0",
-        )
-        assign_btn = types.InlineKeyboardButton(
-            text=f"-> {idx}. В идею",
-            callback_data=f"assign_list:{art['id']}",
-        )
-        keyboard.row(read_btn, assign_btn)
-    text = MSG_ARTICLES_TITLE.format(count=len(articles)) + "\n\n" + "\n".join(lines)
-    # Разбиваем длинный текст, клавиатуру добавляем к последнему сообщению
-    if len(text) <= MESSAGE_CHUNK_SIZE:
-        bot.send_message(message.chat.id, text, reply_markup=keyboard)
+    if message_id is None:
+        bot.send_message(chat_id, screen.text, reply_markup=screen.markup)
     else:
-        send_long_message(message.chat.id, text)
-        bot.send_message(message.chat.id, "Привязка статей к идеям:", reply_markup=keyboard)
+        bot.edit_message_text(screen.text, chat_id=chat_id, message_id=message_id,
+                              reply_markup=screen.markup)
 
 
-@bot.callback_query_handler(func=lambda call: call.data.startswith('reassign:'))
-def handle_reassign_start(call: telebot.types.CallbackQuery) -> None:
-    """Начало перепривязки. Callback: reassign:{article_id}:{source_idea_id}"""
+def _show_catalog(user_id: int, kind: str, page: int = 0, message_id: int | None = None,
+                  idea: dict | None = None, parent: int = 0) -> None:
+    # Private chats only. Every page is scoped by the caller, including shared articles.
+    entries, total, page = catalog_page(user_id, kind, page, ui.CATALOG_SIZE, idea['id'] if idea else 0)
+    if not entries and not idea:
+        empty = MSG_IDEAS_EMPTY if kind == 'ideas' else MSG_ARTICLES_EMPTY
+        if message_id is None:
+            bot.send_message(user_id, empty)
+        else:
+            bot.edit_message_text(empty, chat_id=user_id, message_id=message_id)
+        return
+    _show_screen(user_id, ui.catalog(kind, entries, page, total, idea, parent), message_id)
+
+
+@bot.message_handler(commands=['ideas', 'articles'])
+def handle_catalog(message: types.Message) -> None:
+    command = telebot.util.extract_command(message.text)
+    _show_catalog(message.from_user.id, command)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('catalog:'))
+def handle_catalog_page(call: types.CallbackQuery) -> None:
+    match = re.fullmatch(r'catalog:(articles|ideas):([0-9]{1,8})', call.data)
+    if not match:
+        _answer(call, feed.TEXT_STALE_BUTTON)
+        return
+    _answer(call)
+    _show_catalog(call.from_user.id, match[1], int(match[2]), call.message.message_id)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith(('assign_list:', 'reassign:')))
+def handle_catalog_picker(call: types.CallbackQuery) -> None:
     user_id = call.from_user.id
-    parts = call.data.split(':')
-    article_id, source_idea_id = int(parts[1]), int(parts[2])
-    logger.info(
-        'Перепривязка: user_id=%s, article_id=%d, source_idea_id=%d',
-        user_id, article_id, source_idea_id,
-    )
-    ideas = [i for i in get_user_ideas(user_id) if i['id'] != source_idea_id]
+    match = re.fullmatch(r'(?:assign_list:([0-9]{1,18})|reassign:([0-9]{1,18}):([0-9]{1,18}))', call.data)
+    if not match:
+        _answer(call, feed.TEXT_STALE_BUTTON)
+        return
+    article_id = int(match[1] or match[2])
+    source = int(match[3]) if match[3] else None
+    article = get_readable_article(article_id, user_id)
+    if not article or (source and not any(i['id'] == source for i in get_ideas_by_article(article_id, user_id))):
+        _answer(call, 'Статья недоступна')
+        return
+    ideas = [i for i in get_user_ideas(user_id) if i['id'] != source]
     if not ideas:
-        bot.answer_callback_query(call.id, MSG_REASSIGN_NO_IDEAS)
+        _answer(call, MSG_REASSIGN_NO_IDEAS if source else MSG_ASSIGN_NO_IDEAS)
         return
-    pending_reassign[user_id] = {
-        'article_id': article_id,
-        'source_idea_id': source_idea_id,
-        'selected_ideas': set(),
-    }
-    bot.send_message(
-        call.message.chat.id,
-        MSG_REASSIGN_SELECT,
-        reply_markup=create_reassign_keyboard(ideas, set()),
-    )
-    bot.answer_callback_query(call.id)
-
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith('toggle_reassign:'))
-def handle_toggle_reassign(call: telebot.types.CallbackQuery) -> None:
-    """Toggle выбора идеи при перепривязке."""
-    user_id = call.from_user.id
-    session = pending_reassign.get(user_id)
-    if not session:
-        bot.answer_callback_query(call.id, "Сессия истекла")
-        return
-    idea_id = int(call.data.split(':')[1])
-    selected = session['selected_ideas']
-    if idea_id in selected:
-        selected.discard(idea_id)
-    else:
-        selected.add(idea_id)
-    ideas = [i for i in get_user_ideas(user_id) if i['id'] != session['source_idea_id']]
-    bot.edit_message_reply_markup(
-        call.message.chat.id,
-        call.message.message_id,
-        reply_markup=create_reassign_keyboard(ideas, selected),
-    )
-    bot.answer_callback_query(call.id)
-
-
-@bot.callback_query_handler(func=lambda call: call.data == 'reassign_done')
-def handle_reassign_done(call: telebot.types.CallbackQuery) -> None:
-    """Завершение перепривязки: link к новым идеям, unlink из старой."""
-    user_id = call.from_user.id
-    session = pending_reassign.pop(user_id, None)
-    if not session or not session['selected_ideas']:
-        bot.answer_callback_query(call.id, MSG_REASSIGN_CANCELLED)
-        return
-    for idea_id in session['selected_ideas']:
-        link_article_to_idea(session['article_id'], idea_id, user_id)
-    unlink_article_from_idea(session['article_id'], session['source_idea_id'], user_id)
-    logger.info(
-        'Перепривязка завершена: user_id=%s, article_id=%d, из idea_id=%d в ideas=%s',
-        user_id, session['article_id'], session['source_idea_id'],
-        list(session['selected_ideas']),
-    )
-    bot.edit_message_text(MSG_REASSIGN_DONE, call.message.chat.id, call.message.message_id)
-    bot.answer_callback_query(call.id)
-
-
-@bot.callback_query_handler(func=lambda call: call.data == 'reassign_cancel')
-def handle_reassign_cancel(call: telebot.types.CallbackQuery) -> None:
-    """Отмена перепривязки."""
-    user_id = call.from_user.id
-    pending_reassign.pop(user_id, None)
-    bot.edit_message_text(MSG_REASSIGN_CANCELLED, call.message.chat.id, call.message.message_id)
-    bot.answer_callback_query(call.id)
-
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith('assign_list:'))
-def handle_assign_list_start(call: telebot.types.CallbackQuery) -> None:
-    """Начало привязки статьи к идеям из общего списка /articles."""
-    user_id = call.from_user.id
-    article_id = int(call.data.split(':')[1])
-    logger.info('Привязка из /articles: user_id=%s, article_id=%d', user_id, article_id)
-    ideas = get_user_ideas(user_id)
-    if not ideas:
-        bot.answer_callback_query(call.id, MSG_ASSIGN_NO_IDEAS)
-        return
-    pending_assign_list[user_id] = {
-        'article_id': article_id,
-        'selected_ideas': set(),
-    }
-    bot.send_message(
-        call.message.chat.id,
-        MSG_ASSIGN_SELECT,
-        reply_markup=create_assign_list_keyboard(ideas, set()),
-    )
-    bot.answer_callback_query(call.id)
-
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith('toggle_assign_list:'))
-def handle_toggle_assign_list(call: telebot.types.CallbackQuery) -> None:
-    """Toggle выбора идеи при привязке из общего списка."""
-    user_id = call.from_user.id
-    session = pending_assign_list.get(user_id)
-    if not session:
-        bot.answer_callback_query(call.id, "Сессия истекла")
-        return
-    idea_id = int(call.data.split(':')[1])
-    selected = session['selected_ideas']
-    if idea_id in selected:
-        selected.discard(idea_id)
-    else:
-        selected.add(idea_id)
-    ideas = get_user_ideas(user_id)
-    bot.edit_message_reply_markup(
-        call.message.chat.id,
-        call.message.message_id,
-        reply_markup=create_assign_list_keyboard(ideas, selected),
-    )
-    bot.answer_callback_query(call.id)
-
-
-@bot.callback_query_handler(func=lambda call: call.data == 'assign_list_done')
-def handle_assign_list_done(call: telebot.types.CallbackQuery) -> None:
-    """Завершение привязки статьи к идеям из общего списка."""
-    user_id = call.from_user.id
-    session = pending_assign_list.pop(user_id, None)
-    if not session or not session['selected_ideas']:
-        bot.answer_callback_query(call.id, MSG_ASSIGN_CANCELLED)
-        return
-    for idea_id in session['selected_ideas']:
-        link_article_to_idea(session['article_id'], idea_id, user_id)
-    logger.info(
-        'Привязка из /articles завершена: user_id=%s, article_id=%d, ideas=%s',
-        user_id, session['article_id'], list(session['selected_ideas']),
-    )
-    bot.edit_message_text(MSG_ASSIGN_DONE, call.message.chat.id, call.message.message_id)
-    bot.answer_callback_query(call.id)
-
-
-@bot.callback_query_handler(func=lambda call: call.data == 'assign_list_cancel')
-def handle_assign_list_cancel(call: telebot.types.CallbackQuery) -> None:
-    """Отмена привязки из общего списка."""
-    user_id = call.from_user.id
-    pending_assign_list.pop(user_id, None)
-    bot.edit_message_text(MSG_ASSIGN_CANCELLED, call.message.chat.id, call.message.message_id)
-    bot.answer_callback_query(call.id)
+    _answer(call)
+    state = IdeaSelection(article_id, source_idea_id=source)
+    if source is None:
+        state.load_links(user_id)
+    prompt = MSG_REASSIGN_SELECT if source else MSG_ASSIGN_SELECT
+    sent = bot.send_message(user_id, ui.compact(article['title'], 120) + '\n\n' + prompt,
+                            reply_markup=_idea_keyboard(ideas, state))
+    _remember_picker(user_id, sent.message_id, state)
 
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('gen_md:'))
@@ -2087,7 +1891,7 @@ def handle_feed(message: telebot.types.Message) -> None:
         logger.exception('/feed: ошибка для %s', user_id)
         bot.send_message(chat_id, MSG_FEED_UNAVAILABLE)
         return
-    bot.send_message(chat_id, text, reply_markup=_to_markup(rows) if rows else None)
+    _send_list(chat_id, text, rows)
 
 
 @bot.callback_query_handler(func=lambda call: (call.data or '').startswith('hl:'))
@@ -2112,7 +1916,7 @@ def handle_list_callback(call: telebot.types.CallbackQuery) -> None:
         return
     _answer(call)
     text, rows = page
-    bot.send_message(chat_id, text, reply_markup=_to_markup(rows) if rows else None)
+    _send_list(chat_id, text, rows)
 
 
 def _start_summary(call: telebot.types.CallbackQuery, chat_id: int, user_id: int,
@@ -2120,7 +1924,10 @@ def _start_summary(call: telebot.types.CallbackQuery, chat_id: int, user_id: int
     """Registry check, immediate answer, view, then the generation in a background thread."""
     habr_id = click.habr_id
     source = feed.view_source(click.kind)
-    result = feed.REGISTRY.click(habr_id, chat_id)
+    # Tapping Telegram's reply header jumps back to the original digest or feed.
+    parent = getattr(call.message, 'reply_to_message', None) or call.message
+    origin = feed.SummaryOrigin(parent.message_id, click.next_summary())
+    result = feed.REGISTRY.click(habr_id, chat_id, origin)
     _answer(call, result.text)
     try:
         habr_store.record_view(user_id, habr_id, source)
@@ -2148,18 +1955,19 @@ def _summary_job(chat_id: int, user_id: int, habr_id: int, source: str) -> None:
             _deliver_to_all(chat_id, run.waiters, outcome)
             return
         # The clicker already got everything from _summarize_for_user
-        _deliver_to_all(None, run.waiters, run.result)
+        _deliver_to_all(None, run.waiters, run.result, run.origins)
     except Exception:
         logger.exception('Сбой фоновой задачи саммари habr_id=%s', habr_id)
 
 
-def _deliver_to_all(clicker_chat: int | None, waiters, outcome: SummaryOutcome) -> None:
+def _deliver_to_all(clicker_chat: int | None, waiters, outcome: SummaryOutcome,
+                    origins: dict[int, feed.SummaryOrigin] | None = None) -> None:
     """Sends the outcome to the clicker (if given) and each waiter; one failed chat does not stop the rest."""
     chats = ([clicker_chat] if clicker_chat is not None else []) + sorted(waiters)
     for chat in chats:
         try:
             # Private chats only (access gate): the chat id is the user id
-            _deliver_outcome(chat, chat, outcome)
+            _deliver_outcome(chat, chat, outcome, (origins or {}).get(chat))
         except Exception as e:
             logger.error('Не удалось доставить саммари в чат %s: %s', chat, _error_text(e))
 
@@ -2217,7 +2025,7 @@ def digest_send(chat_id: int, text: str, rows: list | None) -> None:
     `send` injected into digest.py: keyboard rows -> InlineKeyboardMarkup. Telegram
     exceptions propagate on purpose (digest.py's 403/400/429 policy depends on them).
     """
-    bot.send_message(chat_id, text, reply_markup=_to_markup(rows) if rows else None)
+    _send_list(chat_id, text, rows)
 
 
 def _command_args(message: telebot.types.Message) -> list[str]:
@@ -2307,179 +2115,50 @@ def handle_unknown(message: telebot.types.Message) -> None:
 # ========================
 
 
-@bot.callback_query_handler(func=lambda call: call.data.startswith('view_idea:'))
-def handle_view_idea(call: telebot.types.CallbackQuery) -> None:
-    """
-    Обрабатывает нажатие кнопки просмотра идеи.
-
-    Показывает детали идеи с возможностью редактирования и удаления.
-    """
-    user_id = call.from_user.id
-    idea_id = int(call.data.split(':')[1])
-
-    idea = get_idea_by_id(idea_id, user_id)
-
+@bot.callback_query_handler(func=lambda call: call.data.startswith(('view_idea:', 'cancel_delete:')))
+def handle_view_idea(call: types.CallbackQuery) -> None:
+    match = re.fullmatch(r'(?:view_idea|cancel_delete):([0-9]{1,18})(?::([0-9]{1,8}))?', call.data)
+    idea = get_idea_by_id(int(match[1]), call.from_user.id) if match else None
     if not idea:
-        bot.answer_callback_query(call.id, MSG_IDEA_NOT_FOUND)
+        _answer(call, MSG_IDEA_NOT_FOUND)
         return
-
-    # Формируем сообщение с деталями идеи
-    idea_text = f"**{idea['name']}**\n\n{idea['description'] or '(нет описания)'}"
-
-    # Создаём клавиатуру с кнопками
-    keyboard = types.InlineKeyboardMarkup(row_width=2)
-    articles_btn = types.InlineKeyboardButton(
-        text="📚 Статьи",
-        callback_data=f"idea_articles:{idea_id}",
-    )
-    edit_btn = types.InlineKeyboardButton(
-        text="✏️ Редактировать",
-        callback_data=f"edit_idea:{idea_id}",
-    )
-    delete_btn = types.InlineKeyboardButton(
-        text="🗑️ Удалить",
-        callback_data=f"delete_idea:{idea_id}",
-    )
-    generate_md_btn = types.InlineKeyboardButton(
-        text="Описание (.md)",
-        callback_data=f"gen_md:{idea_id}",
-    )
-    keyboard.row(articles_btn, generate_md_btn)
-    keyboard.row(edit_btn, delete_btn)
-
-    bot.edit_message_text(
-        idea_text,
-        chat_id=call.message.chat.id,
-        message_id=call.message.message_id,
-        reply_markup=keyboard,
-    )
-    bot.answer_callback_query(call.id)
+    _answer(call)
+    _show_screen(call.from_user.id, ui.idea_detail(idea, int(match[2] or 0)), call.message.message_id)
 
 
-@bot.callback_query_handler(func=lambda call: call.data.startswith('idea_articles:'))
-def handle_idea_articles(call: telebot.types.CallbackQuery) -> None:
-    """
-    Показывает список статей, привязанных к идее.
-
-    Callback data формат: idea_articles:{idea_id}
-    """
-    user_id = call.from_user.id
-    idea_id = int(call.data.split(':')[1])
-
-    idea = get_idea_by_id(idea_id, user_id)
+@bot.callback_query_handler(func=lambda call: call.data.startswith(('folder:', 'idea_articles:')))
+def handle_idea_articles(call: types.CallbackQuery) -> None:
+    match = re.fullmatch(r'(?:folder|idea_articles):([0-9]{1,18})(?::([0-9]{1,8}):([0-9]{1,8}))?', call.data)
+    idea = get_idea_by_id(int(match[1]), call.from_user.id) if match else None
     if not idea:
-        bot.answer_callback_query(call.id, MSG_IDEA_NOT_FOUND)
+        _answer(call, MSG_IDEA_NOT_FOUND)
         return
-
-    articles = get_articles_by_idea(idea_id, user_id)
-
-    if not articles:
-        # Нет статей — показываем сообщение с кнопкой "Назад"
-        keyboard = types.InlineKeyboardMarkup()
-        back_btn = types.InlineKeyboardButton(
-            text="⬅️ Назад",
-            callback_data=f"view_idea:{idea_id}",
-        )
-        keyboard.add(back_btn)
-
-        bot.edit_message_text(
-            MSG_IDEA_NO_ARTICLES,
-            chat_id=call.message.chat.id,
-            message_id=call.message.message_id,
-            reply_markup=keyboard,
-        )
-        bot.answer_callback_query(call.id)
-        return
-
-    # Формируем список статей с кнопками
-    keyboard = types.InlineKeyboardMarkup(row_width=2)
-
-    for idx, article in enumerate(articles, 1):
-        article_id = article['id']
-        title = article['title'][:25] + "..." if len(article['title']) > 25 else article['title']
-
-        # Кнопка "Конспект" и "Отвязать" для каждой статьи
-        summary_btn = types.InlineKeyboardButton(
-            text=f"📄 {idx}. {title}",
-            callback_data=f"show_summary:{article_id}:{idea_id}",
-        )
-        unlink_btn = types.InlineKeyboardButton(
-            text="🔗❌",
-            callback_data=f"unlink:{article_id}:{idea_id}",
-        )
-        reassign_btn = types.InlineKeyboardButton(
-            text="->",
-            callback_data=f"reassign:{article_id}:{idea_id}",
-        )
-        keyboard.row(summary_btn, unlink_btn, reassign_btn)
-
-    # Кнопка "Назад"
-    back_btn = types.InlineKeyboardButton(
-        text="⬅️ Назад к идее",
-        callback_data=f"view_idea:{idea_id}",
-    )
-    keyboard.add(back_btn)
-
-    bot.edit_message_text(
-        MSG_IDEA_ARTICLES_TITLE.format(name=idea['name']),
-        chat_id=call.message.chat.id,
-        message_id=call.message.message_id,
-        reply_markup=keyboard,
-    )
-    bot.answer_callback_query(call.id)
+    _answer(call)
+    _show_catalog(call.from_user.id, 'folder', int(match[2] or 0), call.message.message_id, idea, int(match[3] or 0))
 
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('show_summary:'))
-def handle_show_summary(call: telebot.types.CallbackQuery) -> None:
-    """
-    Показывает конспект статьи.
-
-    Callback data формат: show_summary:{article_id}:{idea_id}
-    """
-    parts = call.data.split(':')
-    article_id = int(parts[1])
-
-    article = get_article_by_id(article_id)
+def handle_show_summary(call: types.CallbackQuery) -> None:
+    match = re.fullmatch(r'show_summary:([0-9]{1,18}):[0-9]{1,18}', call.data)
+    article = get_readable_article(int(match[1]), call.from_user.id) if match else None
     if not article:
-        bot.answer_callback_query(call.id, "Статья не найдена")
+        _answer(call, 'Статья не найдена')
         return
-
-    summary = article.get('summary', '(конспект отсутствует)')
-    title = article.get('title', 'Без названия')
-    url = article.get('url', '')
-
-    # Отправляем конспект отдельным сообщением
-    header = f"📄 {title}\n🔗 {url}\n\n"
-    bot.answer_callback_query(call.id)
-
-    if len(header) + len(summary) <= TELEGRAM_MAX_MESSAGE_LENGTH:
-        bot.send_message(call.message.chat.id, header + summary)
-    else:
-        bot.send_message(call.message.chat.id, header)
-        send_long_message(call.message.chat.id, summary)
+    _answer(call)
+    header = f"📄 {article['title']}\n🔗 {article['url']}\n\n"
+    _send_saved_summary(call.message.chat.id, call.from_user.id, article, header)
 
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('unlink:'))
-def handle_unlink_article(call: telebot.types.CallbackQuery) -> None:
-    """
-    Отвязывает статью от идеи.
-
-    Callback data формат: unlink:{article_id}:{idea_id}
-    """
+def handle_unlink_article(call: types.CallbackQuery) -> None:
     user_id = call.from_user.id
-    parts = call.data.split(':')
-    article_id = int(parts[1])
-    idea_id = int(parts[2])
-
-    success = unlink_article_from_idea(article_id, idea_id, user_id)
-
-    if success:
-        bot.answer_callback_query(call.id, MSG_ARTICLE_UNLINKED)
-        # Обновляем список статей — симулируем нажатие на "Статьи"
-        call.data = f"idea_articles:{idea_id}"
-        handle_idea_articles(call)
-    else:
-        bot.answer_callback_query(call.id, "Не удалось отвязать статью")
+    match = re.fullmatch(r'unlink:([0-9]{1,18}):([0-9]{1,18})(?::([0-9]{1,8}):([0-9]{1,8}))?', call.data)
+    idea = get_idea_by_id(int(match[2]), user_id) if match else None
+    if not idea or not unlink_article_from_idea(int(match[1]), idea['id'], user_id):
+        _answer(call, 'Не удалось отвязать статью')
+        return
+    _answer(call, MSG_ARTICLE_UNLINKED)
+    _show_catalog(user_id, 'folder', int(match[3] or 0), call.message.message_id, idea, int(match[4] or 0))
 
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('edit_idea:'))
@@ -2500,10 +2179,11 @@ def handle_edit_idea(call: telebot.types.CallbackQuery) -> None:
 
     # Показываем текущее название и запрашиваем новое
     current_text = (
-        f"Текущее название: *{idea['name']}*\n\n"
+        f"Текущее название: {idea['name']}\n\n"
         "Пришли новое название идеи:"
     )
-    bot.send_message(call.message.chat.id, current_text, parse_mode='Markdown')
+    _answer(call)
+    send_long_message(call.message.chat.id, current_text)
     bot.register_next_step_handler(call.message, process_edit_name, user_id, idea_id)
 
 
@@ -2527,11 +2207,11 @@ def process_edit_name(message: telebot.types.Message, user_id: int, idea_id: int
     if idea:
         current_desc = idea['description'] or '(нет описания)'
         current_text = (
-            f"Новое название: *{new_name}*\n\n"
+            f"Новое название: {new_name}\n\n"
             f"Текущее описание:\n{current_desc}\n\n"
             "Пришли новое описание (или /skip чтобы оставить текущее):"
         )
-        bot.send_message(message.chat.id, current_text, parse_mode='Markdown')
+        send_long_message(message.chat.id, current_text)
 
     # Регистрируем следующий шаг - получение нового описания
     bot.register_next_step_handler(message, process_edit_description, user_id, idea_id, new_name)
@@ -2584,10 +2264,11 @@ def handle_delete_idea(call: telebot.types.CallbackQuery) -> None:
         return
 
     # Создаём клавиатуру подтверждения
+    _answer(call)
     keyboard = types.InlineKeyboardMarkup(row_width=1)
     confirm_btn = types.InlineKeyboardButton(
         text="Да",
-        callback_data=f"confirm_delete:{idea_id}",
+        callback_data=f"confirm_delete:{idea_id}", style="danger",
     )
     cancel_btn = types.InlineKeyboardButton(
         text="Отмена",
@@ -2601,7 +2282,6 @@ def handle_delete_idea(call: telebot.types.CallbackQuery) -> None:
         message_id=call.message.message_id,
         reply_markup=keyboard,
     )
-    bot.answer_callback_query(call.id)
 
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('confirm_delete:'))
@@ -2612,6 +2292,7 @@ def handle_confirm_delete(call: telebot.types.CallbackQuery) -> None:
     user_id = call.from_user.id
     idea_id = int(call.data.split(':')[1])
 
+    _answer(call)
     try:
         success = delete_idea(idea_id, user_id)
         if success:
@@ -2633,53 +2314,6 @@ def handle_confirm_delete(call: telebot.types.CallbackQuery) -> None:
             message_id=call.message.message_id,
         )
         logger.error('Ошибка удаления идеи для %s: %s', user_id, e)
-
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith('cancel_delete:'))
-def handle_cancel_delete(call: telebot.types.CallbackQuery) -> None:
-    """
-    Обрабатывает отмену удаления идеи.
-    """
-    idea_id = int(call.data.split(':')[1])
-
-    # Получаем обновлённую информацию об идее
-    user_id = call.from_user.id
-    idea = get_idea_by_id(idea_id, user_id)
-
-    if idea:
-        # Возвращаемся к просмотру деталей идеи
-        idea_text = f"**{idea['name']}**\n\n{idea['description'] or '(нет описания)'}"
-
-        keyboard = types.InlineKeyboardMarkup(row_width=2)
-        articles_btn = types.InlineKeyboardButton(
-            text="📚 Статьи",
-            callback_data=f"idea_articles:{idea_id}",
-        )
-        edit_btn = types.InlineKeyboardButton(
-            text="✏️ Редактировать",
-            callback_data=f"edit_idea:{idea_id}",
-        )
-        delete_btn = types.InlineKeyboardButton(
-            text="🗑️ Удалить",
-            callback_data=f"delete_idea:{idea_id}",
-        )
-        keyboard.row(articles_btn)
-        keyboard.row(edit_btn, delete_btn)
-
-        bot.edit_message_text(
-            idea_text,
-            chat_id=call.message.chat.id,
-            message_id=call.message.message_id,
-            reply_markup=keyboard,
-        )
-    else:
-        bot.edit_message_text(
-            MSG_IDEA_NOT_FOUND,
-            chat_id=call.message.chat.id,
-            message_id=call.message.message_id,
-        )
-
-    bot.answer_callback_query(call.id)
 
 
 def main() -> None:

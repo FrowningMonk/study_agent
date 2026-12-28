@@ -495,16 +495,48 @@ def load_page(list_id: int, offset: int) -> dict | None:
 Rows = list[list[tuple[str, str]]]
 
 
+@dataclass(frozen=True)
+class ArticlePreview:
+    position: int
+    title: str
+    score: str
+    comments: str
+    description: str = ''
+
+    @classmethod
+    def from_meta(cls, position: int, meta: dict | None, description: str = ''):
+        meta = meta or {}
+        return cls(position, sanitize_title(meta.get('title')), _fmt_int(meta.get('score')),
+                   _fmt_int(meta.get('comments_count', meta.get('comments'))), description)
+
+    def line(self) -> str:
+        return f'{self.position}. {self.title} — рейтинг {self.score}, комментарии {self.comments}'
+
+
+class ArticleRows(list):
+    """Keep (text, rows) for CLI/plain delivery and carry the same structured
+    inputs to Telegram. Never parse rendered titles or model output as buttons.
+    """
+
+    def __init__(self, rows: Rows, list_id: int, heading: str, cards: list[ArticlePreview],
+                 more: int | None, footer: str = ''):
+        super().__init__(rows)
+        self.list_id = list_id
+        self.heading = heading
+        self.cards = cards
+        self.more = more
+        self.footer = footer
+        if more is not None:
+            self.append(more_row(list_id, more))
+
+
 def _fmt_int(value: Any) -> str:
     return str(value) if isinstance(value, int) else '—'
 
 
 def render_line(position: int, meta: dict | None) -> str:
     """'11. Title — рейтинг 42, комментарии 7'; missing fields render as safe placeholders."""
-    meta = meta or {}
-    comments = meta.get('comments_count', meta.get('comments'))
-    return f'{position}. {sanitize_title(meta.get("title"))} — рейтинг {_fmt_int(meta.get("score"))}, ' \
-           f'комментарии {_fmt_int(comments)}'
+    return ArticlePreview.from_meta(position, meta).line()
 
 
 def number_rows(list_id: int, positions) -> Rows:
@@ -531,13 +563,16 @@ def render_page(list_id: int, kind: str, list_date: date | str, entries, total: 
     One page: numbered lines, numeric buttons in rows of 5, `Ещё 10 ▶` only if more
     items remain, otherwise the end text. `entries` = [(position, metadata|None)].
     """
-    lines = [render_line(pos, meta) for pos, meta in entries]
-    rows = number_rows(list_id, [pos for pos, _ in entries])
+    cards = [ArticlePreview.from_meta(pos, meta) for pos, meta in entries]
+    lines = [card.line() for card in cards]
     more = next_offset(kind, offset, total)
-    if more is not None:
-        rows.append(more_row(list_id, more))
-    else:
-        lines += ['', end_text(kind, list_date)]
+    footer = end_text(kind, list_date) if more is None else ''
+    if footer:
+        lines += ['', footer]
+    heading = {'feed': 'Твои хабы за сутки', 'digest_site': 'Лучшее на Хабре',
+               'digest_hubs': 'Твои хабы'}[kind]
+    rows = ArticleRows(number_rows(list_id, [c.position for c in cards]),
+                       list_id, heading, cards, more, footer)
     return '\n'.join(lines), rows
 
 
@@ -602,6 +637,11 @@ class ListCallback:
     list_date: str
     total: int
     habr_id: int | None = None
+
+    def next_summary(self) -> str | None:
+        if self.action == 's' and self.value < min(self.total, _MAX_POS_OR_OFFSET):
+            return encode_summary(self.list_id, self.value + 1)
+        return None
 
 
 def _stale(user_id: int, data: Any, reason: str) -> None:
@@ -669,16 +709,24 @@ class ClickResult(NamedTuple):
     text: str | None      # answer for the user; None when the caller starts generation
 
 
+class SummaryOrigin(NamedTuple):
+    """Navigation belongs to a particular reader, never to the shared summary."""
+    message_id: int
+    next_callback: str | None
+
+
 class GenerationOutcome(NamedTuple):
     result: Any
     error: Exception | None
     waiters: set[int]
+    origins: dict[int, SummaryOrigin] | None = None
 
 
 @dataclass
 class _Entry:
     owner_chat: int
     waiters: set[int]
+    origins: dict[int, SummaryOrigin]
 
 
 class InFlightRegistry:
@@ -692,22 +740,31 @@ class InFlightRegistry:
         self._lock = threading.Lock()
         self._entries: dict[int, _Entry] = {}
 
-    def click(self, habr_id: int, chat_id: int) -> ClickResult:
+    def click(self, habr_id: int, chat_id: int, origin: SummaryOrigin | None = None) -> ClickResult:
         with self._lock:
             entry = self._entries.get(habr_id)
             if entry is None:
-                self._entries[habr_id] = _Entry(chat_id, set())
+                self._entries[habr_id] = _Entry(chat_id, set(), {chat_id: origin} if origin else {})
                 return ClickResult(CLICK_STARTED, None)
             if chat_id == entry.owner_chat or chat_id in entry.waiters:
                 return ClickResult(CLICK_ALREADY_RUNNING, TEXT_ALREADY_RUNNING)
             entry.waiters.add(chat_id)
+            if origin:
+                entry.origins[chat_id] = origin
             return ClickResult(CLICK_WAITER, TEXT_WAITER)
+
+    def origin(self, habr_id: int, chat_id: int) -> SummaryOrigin | None:
+        with self._lock:
+            entry = self._entries.get(habr_id)
+            return entry.origins.get(chat_id) if entry else None
+
+    def _pop(self, habr_id: int) -> _Entry:
+        with self._lock:
+            return self._entries.pop(habr_id, None) or _Entry(0, set(), {})
 
     def finish(self, habr_id: int) -> set[int]:
         """Clears the entry; returns the waiter chat ids (owner not included)."""
-        with self._lock:
-            entry = self._entries.pop(habr_id, None)
-        return set(entry.waiters) if entry else set()
+        return self._pop(habr_id).waiters
 
     def run(self, habr_id: int, generate: Callable[[], Any]) -> GenerationOutcome:
         """
@@ -721,8 +778,8 @@ class InFlightRegistry:
         except Exception as e:  # noqa: BLE001 — handed to the caller with the waiters
             error = e
         finally:
-            waiters = self.finish(habr_id)
-        return GenerationOutcome(result, error, waiters)
+            entry = self._pop(habr_id)
+        return GenerationOutcome(result, error, entry.waiters, entry.origins or None)
 
     def clear(self) -> None:
         with self._lock:
